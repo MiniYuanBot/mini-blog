@@ -22,7 +22,7 @@ lang: zh-CN
 | Throughput & Cost | $\text{Throughput} \approx \sum_j b_j\tau/T_{step,j}$；$\text{Cost} \propto \int N(t)\,dt$                                                                   | 5    |
 | Supply            | $N_{ready}(t) \approx N_{target}(t-T_{scale}) - N_{failed}(t)$                                                                                               | 6    |
 
-章节按尺度排列：从一个 Engine 的一步，到一条请求，再到整个集群随时间的变化。记号的完整含义见主文 1.1 节，常用的几个是：$W$ 权重字节数，$s_{kv}$ 每 token 的 KV 字节数，$b$ 一步中的并发请求数，$n_p$ 一步中的 prefill token 数，$\tau$ 每步产出的 token 数，$L_{hit}$ 命中缓存的前缀长度，$\rho_j$ 副本 $j$ 的利用率，$T_{scale}$ 扩容所需的时间。
+章节按尺度排列：从一个 Engine 的一步，到一条请求，再到整个集群随时间的变化。记号的完整含义见主文 1.1 节，常用的几个是：$W$ 权重字节数，$s_{kv}$ 每 token 的 KV 字节数，$b$ 一步中的并发请求数，$n_p$ 一步中的 prefill token 数，$\tau$ 每步产出的 token 数，$L_{hit}$ 命中缓存的前缀长度，$\rho_j$ replica $j$ 的利用率，$T_{scale}$ 扩容所需的时间。
 
 每项技术都标注为：
 
@@ -115,13 +115,13 @@ $$
 
 原文表中的 Model Parallelism (TP, PP, EP)、Sequence / Context Parallelism、Data Parallelism 都是 Partition 算子在不同维度上的应用。一个直观的比较：
 
-| 并行方式 | 切分维度 | 每 GPU 的权重      | 通信                       | 对单 token 时延         | 主要用途                 |
-| -------- | -------- | ------------------ | -------------------------- | ----------------------- | ------------------------ |
-| TP       | 层内张量 | $W/t$              | 每层 2 次 all-reduce       | 降低（memory-bound 时） | 降低 TPOT、放下大模型    |
-| PP       | 层间     | $W/p$              | stage 间点对点传激活       | 不降低，甚至增加        | 跨节点放下大模型、吞吐   |
-| EP       | MoE 专家 | 专家 / $e$         | 每层 2 次 all-to-all       | 取决于通信              | 大 MoE、提高每专家 batch |
-| CP / SP  | 序列     | 不变（与其他组合） | KV 环形传递 / all-gather   | 降低长 prefill 的 TTFT  | 超长上下文               |
-| DP       | 请求     | $W$（完整副本）    | 无（MoE 中与 EP 组合时有） | 不变                    | 扩展吞吐                 |
+| 并行方式 | 切分维度 | 每 GPU 的权重       | 通信                       | 对单 token 时延         | 主要用途                 |
+| -------- | -------- | ------------------- | -------------------------- | ----------------------- | ------------------------ |
+| TP       | 层内张量 | $W/t$               | 每层 2 次 all-reduce       | 降低（memory-bound 时） | 降低 TPOT、放下大模型    |
+| PP       | 层间     | $W/p$               | stage 间点对点传激活       | 不降低，甚至增加        | 跨节点放下大模型、吞吐   |
+| EP       | MoE 专家 | 专家 / $e$          | 每层 2 次 all-to-all       | 取决于通信              | 大 MoE、提高每专家 batch |
+| CP / SP  | 序列     | 不变（与其他组合）  | KV 环形传递 / all-gather   | 降低长 prefill 的 TTFT  | 超长上下文               |
+| DP       | 请求     | $W$（完整 replica） | 无（MoE 中与 EP 组合时有） | 不变                    | 扩展吞吐                 |
 
 TP、EP、CP 直接改变 Step Time；PP 主要用来放下更大的模型（Memory Capacity）；DP 不改变 Step Time，扩展的是 service rate $\mu$（Queueing、Throughput & Cost）。它们放在一起，是因为实际部署中总是组合使用。EPLB 与 Attention–FFN Disaggregation 也放在这里：前者让一步不再被最慢的 rank 拖住，后者把 attention 与 FFN 拆到不同的 GPU 上。
 
@@ -165,16 +165,16 @@ TP、EP、CP 直接改变 Step Time；PP 主要用来放下更大的模型（Mem
 
 `Partition · μ（service rate）` · B1 · Router、Cluster Manager、Scheduler
 
-- **机制**：部署多个完整副本，把请求分给不同的副本。每个副本内部还可以组合 TP / PP；MoE 中 attention 的 DP 与专家的 EP 组合。
-- **收益**：吞吐近似线性扩展；副本之间没有通信。
+- **机制**：部署多个完整 replica，把请求分给不同的 replica。每个 replica 内部还可以组合 TP / PP；MoE 中 attention 的 DP 与专家的 EP 组合。
+- **收益**：吞吐近似线性扩展；replica 之间没有通信。
 - **代价**：权重被复制，同样的显存中，权重占比更高、KV 占比更低；需要 Router 做负载均衡（B10）。
-- **适用**：单个副本已经满足时延要求，需要扩展吞吐时。
+- **适用**：单个 replica 已经满足时延要求，需要扩展吞吐时。
 
 #### Expert Load Balancing (EPLB)
 
 `Relocate · 各 rank 的负载` · B10 · Executor、GPU Workers
 
-- **机制**：统计一段时间内每个专家处理的 token 数，为热门专家增加冗余副本，并重新安排专家到 GPU 的映射，使每张卡的负载接近。DeepSeek 的 [EPLB][eplb] 采用分层策略：先在节点之间平衡专家组，再在节点内平衡。[vLLM EPLB][vllm-ep]
+- **机制**：统计一段时间内每个专家处理的 token 数，为热门专家增加冗余 replica，并重新安排专家到 GPU 的映射，使每张卡的负载接近。DeepSeek 的 [EPLB][eplb] 采用分层策略：先在节点之间平衡专家组，再在节点内平衡。[vLLM EPLB][vllm-ep]
 - **收益**：消除专家热点，降低整层的完成时间。注意它处理的是**模型内部**的负载，与 Router 的请求级负载均衡不同。
 - **代价**：冗余专家占用显存；重新放置需要移动权重，可能造成短暂停顿；统计信息存在滞后，负载分布变化快时效果下降。
 - **适用**：大规模 EP 部署，专家负载分布明显不均时。
@@ -214,9 +214,9 @@ TP、EP、CP 直接改变 Step Time；PP 主要用来放下更大的模型（Mem
 
 `Relocate · T_comm、T_xfer` · B5、B10 · Cluster Manager
 
-- **机制**：在集群层面决定副本与分片放在哪里。TP 组放在同一个 NVLink 域内；PP 的 stage 可以跨节点；EP 尽量放在高带宽域（如机柜级的 NVLink 域）内；P/D 的配对放在网络距离近的位置。异构集群中，还可以按阶段选择硬件，例如 prefill 用算力强的卡，decode 用带宽与显存大的卡（[Splitwise][splitwise]）。
+- **机制**：在集群层面决定 replica 与分片放在哪里。TP 组放在同一个 NVLink 域内；PP 的 stage 可以跨节点；EP 尽量放在高带宽域（如机柜级的 NVLink 域）内；P/D 的配对放在网络距离近的位置。异构集群中，还可以按阶段选择硬件，例如 prefill 用算力强的卡，decode 用带宽与显存大的卡（[Splitwise][splitwise]）。
 - **收益**：$T_{comm}$ 与 $T_{xfer}$ 降低；每类工作跑在合适的硬件上。
-- **代价**：约束越多，集群的装箱问题越难，可能产生资源碎片；放置变化需要重启或迁移副本。
+- **代价**：约束越多，集群的装箱问题越难，可能产生资源碎片；放置变化需要重启或迁移 replica。
 - **适用**：多节点、异构集群。
 
 ### 1.4 Overhead 项：CPU 与运行时
@@ -405,7 +405,7 @@ $$
   - **Block Sharing / Reference Counting**：多个请求共享同一个物理块，块的引用计数决定它何时可以回收。当共享的、尚未填满的块需要分叉（如 parallel sampling、beam search）时使用 Copy-on-Write。
   - **Cache Replacement**：引用计数归零的块不会被立即释放，而是作为"可复用缓存"保留，直到空间不足时按策略淘汰。常见策略是 LRU；在前缀树中应优先淘汰叶子，因为淘汰父节点会让所有子节点失效；也可以考虑重算代价（越深的前缀越贵）或业务优先级。[TensorRT-LLM KV Cache][trt-kv-cache]
 - **收益**：TTFT 中的 $T_{prefill}(L_{in}-L_{hit})$ 直接缩短；省下的算力转化为吞吐。这相当于对"所有请求组成的全局计算图"做公共子表达式消除。
-- **代价**：保留缓存占用显存，但它占用的是本来空闲的块，可以随时淘汰，所以代价很低；哈希与查找有 CPU 开销；命中率高度依赖外部因素：Workload 的前缀结构、路由（请求是否被送到有缓存的副本）、调度（是否在缓存被淘汰前调度）。
+- **代价**：保留缓存占用显存，但它占用的是本来空闲的块，可以随时淘汰，所以代价很低；哈希与查找有 CPU 开销；命中率高度依赖外部因素：Workload 的前缀结构、路由（请求是否被送到有缓存的 replica）、调度（是否在缓存被淘汰前调度）。
 - **适用**：多轮对话、共享 system prompt、few-shot、agent 的长轨迹、RAG 中的热门文档。对每条 prompt 都独一无二的负载几乎没有收益。
 
 #### Non-prefix KV Reuse *（补充）*
@@ -430,19 +430,19 @@ $$
 
 `Relocate · L_hit` · B9（与 B10 权衡） · Router、Shared KV（KV Events / Cache Index）
 
-- **机制**：Router 维护一个全局的前缀索引（通过 KV Events 增量更新，或在 Router 本地维护一棵近似的 radix tree），把请求送到前缀命中最长的副本。为了不制造热点，通常把命中长度与负载结合起来打分，例如 $\text{score} = \alpha\cdot L_{hit} - \beta\cdot \text{load}$，或者在负载超过阈值时退回 load-aware 策略。[Dynamo KV Router][dynamo-router]、[Preble][preble]
-- **收益**：每个副本的缓存只需要覆盖"分配给它的那部分前缀"，整体命中率大幅提高，TTFT 下降。随机路由下，副本越多，命中率越低；cache-aware routing 让命中率不随副本数下降。
-- **代价**：T4：热门前缀会把流量集中到少数副本；索引的维护（事件流、内存）与过时问题（Router 以为命中，实际已被淘汰）。
-- **适用**：前缀共享多的多副本部署，如多轮对话（同一会话的请求应该回到同一副本）、共享 system prompt、agent。
+- **机制**：Router 维护一个全局的前缀索引（通过 KV Events 增量更新，或在 Router 本地维护一棵近似的 radix tree），把请求送到前缀命中最长的 replica。为了不制造热点，通常把命中长度与负载结合起来打分，例如 $\text{score} = \alpha\cdot L_{hit} - \beta\cdot \text{load}$，或者在负载超过阈值时退回 load-aware 策略。[Dynamo KV Router][dynamo-router]、[Preble][preble]
+- **收益**：每个 replica 的缓存只需要覆盖"分配给它的那部分前缀"，整体命中率大幅提高，TTFT 下降。随机路由下，replica 越多，命中率越低；cache-aware routing 让命中率不随 replica 数下降。
+- **代价**：T4：热门前缀会把流量集中到少数 replica；索引的维护（事件流、内存）与过时问题（Router 以为命中，实际已被淘汰）。
+- **适用**：前缀共享多的多 replica 部署，如多轮对话（同一会话的请求应该回到同一 replica）、共享 system prompt、agent。
 
 #### Shared KV Store
 
 `Tier · L_hit（集群范围）` · B9、B4 · Shared KV
 
 - **机制**：把多个节点的 DRAM / SSD 组成一个共享的 KV 池，任何 Engine 都可以存入或取出 KV；Block Directory 记录每个块在哪里。
-- **收益**：前缀在整个集群范围内去重与复用，而不是每个副本各存一份；Engine 的缓存容量与计算资源解耦，可以单独扩容。
+- **收益**：前缀在整个集群范围内去重与复用，而不是每个 replica 各存一份；Engine 的缓存容量与计算资源解耦，可以单独扩容。
 - **代价**：多一跳网络；目录的一致性（块已经被淘汰，目录还没更新）；容量规划。
-- **适用**：副本多、前缀重复多、单机缓存放不下热点前缀的集群。
+- **适用**：replica 多、前缀重复多、单机缓存放不下热点前缀的集群。
 
 #### KV Prefetching
 
@@ -537,13 +537,13 @@ TPOT 是条件期望：一个请求的出字速度取决于它和谁在同一个
 
 ### 3.4 少传：降低 KV 的传输时间
 
-P/D 分离、跨副本复用、offloading 与迁移都要搬运 KV。$T_{xfer}$ 一旦不能被计算掩盖，就会直接进入 TTFT。
+P/D 分离、跨 replica 复用、offloading 与迁移都要搬运 KV。$T_{xfer}$ 一旦不能被计算掩盖，就会直接进入 TTFT。
 
 #### KV Transfer
 
 `Relocate · T_xfer` · B5 · Shared KV、KV Manager、GPU Workers
 
-- **机制**：KV Transfer 是 P/D 分离、跨副本前缀复用、offloading、迁移共同依赖的传输能力。关键点包括：GPU 到 GPU 直接传输（NVLink、GPUDirect RDMA），避免经过 CPU 中转；KV 在 paged layout 下分散成大量小块（每层、每个 block 各一块），需要合并成大的传输，或调整 layout 让同一请求的数据连续；逐层流水，计算第 $i+1$ 层时传输第 $i$ 层。[Mooncake Transfer Engine][mooncake-transfer]、[NIXL][nixl]
+- **机制**：KV Transfer 是 P/D 分离、跨 replica 前缀复用、offloading、迁移共同依赖的传输能力。关键点包括：GPU 到 GPU 直接传输（NVLink、GPUDirect RDMA），避免经过 CPU 中转；KV 在 paged layout 下分散成大量小块（每层、每个 block 各一块），需要合并成大的传输，或调整 layout 让同一请求的数据连续；逐层流水，计算第 $i+1$ 层时传输第 $i$ 层。[Mooncake Transfer Engine][mooncake-transfer]、[NIXL][nixl]
 - **收益**：降低 $T_{xfer}$，让主文 1.5 节的比值向"载入"一侧移动。
 - **代价**：对网络硬件与驱动的依赖；需要在源端和目的端都维护传输状态与完成通知。
 
@@ -580,7 +580,7 @@ $$
 \mathbb{E}[T_{queue}] \approx \frac{\rho}{1-\rho}\cdot\frac{c_a^2+c_s^2}{2}\cdot\mathbb{E}[S],\qquad \rho = \frac{\lambda}{\mu_{eff}}
 $$
 
-Queueing 由利用率 $\rho$ 与变异系数 $c_a$、$c_s$ 决定。提高 service rate $\mu$ 的技术分布在前面几节；本节关注另外三条路：控制进入系统的工作、改变服务的顺序、让各副本的负载均衡。
+Queueing 由利用率 $\rho$ 与变异系数 $c_a$、$c_s$ 决定。提高 service rate $\mu$ 的技术分布在前面几节；本节关注另外三条路：控制进入系统的工作、改变服务的顺序、让各 replica 的负载均衡。
 
 ### 4.1 控制进入的工作
 
@@ -600,7 +600,7 @@ Queueing 由利用率 $\rho$ 与变异系数 $c_a$、$c_s$ 决定。提高 servi
 `Shape · λ（逐级传递）` · B1 · Frontend、Router、Engine
 
 - **机制**：用有界队列与流控，把下游的拥塞信号逐级传回上游。Engine 的队列满了，就不再从 Router 接单；Router 发现所有候选都满了，就让 Frontend 停止接收或返回拒绝。对于读得很慢的客户端，输出缓冲有上限，超过后要么暂停生成，要么断开连接。
-- **收益**：系统各处的队列长度与内存占用有界，过载不会以 OOM 或超时的方式在系统深处爆发；拥塞信号让 Router 能够把请求转向其他副本。
+- **收益**：系统各处的队列长度与内存占用有界，过载不会以 OOM 或超时的方式在系统深处爆发；拥塞信号让 Router 能够把请求转向其他 replica。
 - **代价**：暂停生成意味着请求一直占着 KV 却不产出（容量浪费）；不暂停则需要缓冲。阈值设置不当会让系统在还有余量时提前拒绝。
 - **适用**：多级组件串联的系统，尤其是 Frontend、Router、Engine 分属不同进程或机器时。它与 Admission Control 是一对：Admission Control 决定"入口收不收"，Backpressure 决定"中间怎么传递拥塞"。
 
@@ -647,26 +647,26 @@ Queueing 由利用率 $\rho$ 与变异系数 $c_a$、$c_s$ 决定。提高 servi
 - **代价**：需要知道调用属于哪个程序（API 需要携带程序 ID）；工具调用时长难以预测。
 - **适用**：agent 类负载。
 
-### 4.3 均衡各副本的负载
+### 4.3 均衡各 replica 的负载
 
-总资源够、但部分副本排队而其他副本空闲时（B10），问题在于各副本的 $\rho_j$ 不均。这一组技术决定请求去哪里，或者事后把请求搬走。它们的核心矛盾是 T4（局部性 vs 均衡）。
+总资源够、但部分 replica 排队而其他 replica 空闲时（B10），问题在于各 replica 的 $\rho_j$ 不均。这一组技术决定请求去哪里，或者事后把请求搬走。它们的核心矛盾是 T4（局部性 vs 均衡）。
 
 #### Load-aware Routing
 
 `Relocate · ρ_j` · B10、B1 · Router
 
-- **机制**：根据各副本的负载信号选择目标。信号可以是运行中的请求数、队列长度、KV 使用率，或更准确的"待处理 token 数 / 预计等待时间"。策略可以是选最空闲的，或者 power-of-two-choices：随机抽两个副本，选较空闲的那个。
-- **收益**：各副本的 $\rho_j$ 趋于一致，避免某个副本排队而其他副本空闲。
-- **代价**：负载信息总是有延迟的。如果所有 Router 都选"当前最空闲"的副本，会在同一时刻把请求涌向同一个目标（herding）。power-of-two-choices 对过时信息更鲁棒。另外按请求数衡量负载会忽略长度差异，应该按 token 数衡量。
-- **适用**：多副本部署的基础能力。
+- **机制**：根据各 replica 的负载信号选择目标。信号可以是运行中的请求数、队列长度、KV 使用率，或更准确的"待处理 token 数 / 预计等待时间"。策略可以是选最空闲的，或者 power-of-two-choices：随机抽两个 replica，选较空闲的那个。
+- **收益**：各 replica 的 $\rho_j$ 趋于一致，避免某个 replica 排队而其他 replica 空闲。
+- **代价**：负载信息总是有延迟的。如果所有 Router 都选"当前最空闲"的 replica，会在同一时刻把请求涌向同一个目标（herding）。power-of-two-choices 对过时信息更鲁棒。另外按请求数衡量负载会忽略长度差异，应该按 token 数衡量。
+- **适用**：多 replica 部署的基础能力。
 
 #### Heterogeneity-aware Routing
 
 `Relocate · ρ_j、单位成本` · B10 · Router、Cluster Manager
 
-- **机制**：副本之间并不相同：GPU 型号、并行配置、是否为 prefill / decode 专用、加载了哪些 LoRA。Router 需要按能力过滤，并按"该请求在该副本上的预计成本与时延"选择。例如长上下文请求送到显存大的副本，时延敏感的短请求送到快的副本。[Mélange][melange] 分析了不同请求长度下各种 GPU 的性价比差异。
+- **机制**：replica 之间并不相同：GPU 型号、并行配置、是否为 prefill / decode 专用、加载了哪些 LoRA。Router 需要按能力过滤，并按"该请求在该 replica 上的预计成本与时延"选择。例如长上下文请求送到显存大的 replica，时延敏感的短请求送到快的 replica。[Mélange][melange] 分析了不同请求长度下各种 GPU 的性价比差异。
 - **收益**：让每类请求跑在性价比最高的硬件上。
-- **代价**：需要每类副本的性能模型；类型之间的流量比例变化时，需要配合 Cluster Manager 调整副本组成。
+- **代价**：需要每类 replica 的性能模型；类型之间的流量比例变化时，需要配合 Cluster Manager 调整 replica 组成。
 - **适用**：异构集群、多种部署配置并存。
 
 #### Live Request Migration / Runtime Rescheduling
@@ -677,7 +677,7 @@ Queueing 由利用率 $\rho$ 与变异系数 $c_a$、$c_s$ 决定。提高 servi
 - **收益**：
   - 负载纠偏（B10）：路由时的决策可能因为输出长度不可预测而变差，迁移可以事后修正。
   - 碎片整理：把小请求移走，为长请求腾出连续的容量。
-  - 优先级隔离：把高优先级请求移到空闲副本。
+  - 优先级隔离：把高优先级请求移到空闲 replica。
   - 缩容排空（Supply）：迁走请求后再关闭实例，而不是等待或中断。
 - **代价**：传输带宽；迁移期间两端都占用内存；实现复杂（状态、输出流的衔接）。
 - **适用**：输出长度差异大、负载不均明显、需要频繁扩缩容的场景。
@@ -709,7 +709,7 @@ $$
 
 `Amortize · W（基础权重）` · B10、B4 · Router、Scheduler、Executor、GPU Workers
 
-- **机制**：大量 LoRA 微调模型共享同一个基础模型。基础权重只加载一份，adapter（秩为 $r$ 的小矩阵）按需加载到显存中；[S-LoRA][slora] 把 adapter 与 KV 放在统一的分页内存池中管理；[Punica][punica] 提供 SGMV 等 kernel，让同一个 batch 中的不同请求使用不同的 adapter。Router 优先把请求送到已经加载了对应 adapter 的副本。
+- **机制**：大量 LoRA 微调模型共享同一个基础模型。基础权重只加载一份，adapter（秩为 $r$ 的小矩阵）按需加载到显存中；[S-LoRA][slora] 把 adapter 与 KV 放在统一的分页内存池中管理；[Punica][punica] 提供 SGMV 等 kernel，让同一个 batch 中的不同请求使用不同的 adapter。Router 优先把请求送到已经加载了对应 adapter 的 replica。
 - **收益**：一份基础模型可以服务成千上万个微调模型，避免为每个模型单独部署、并分别预留峰值容量（T9 中"共享"一侧的收益）。
 - **代价**：冷门 adapter 第一次被请求时需要加载，增加 TTFT；LoRA 的计算是低算术强度的小 GEMM，batch 中 adapter 越多越分散；adapter 与 KV 争用显存。
 - **适用**：多租户微调平台，adapter 数量多、单个 adapter 流量小。
@@ -731,7 +731,7 @@ $$
 
 `Provision · 资源配置` · 所有 · Cluster Manager
 
-- **机制**：先离线 profiling 得到各种配置下的性能模型（例如 $T_{step}$ 随 $b$、$n_p$、$\sum c_i$ 的变化曲线），再结合负载模型，搜索满足 SLO 且成本最低的配置：副本数、GPU 型号、并行方式、P:D 比例。[DistServe][distserve] 的放置搜索与 [Dynamo Planner][dynamo-planner] 都属于这一类。
+- **机制**：先离线 profiling 得到各种配置下的性能模型（例如 $T_{step}$ 随 $b$、$n_p$、$\sum c_i$ 的变化曲线），再结合负载模型，搜索满足 SLO 且成本最低的配置：replica 数、GPU 型号、并行方式、P:D 比例。[DistServe][distserve] 的放置搜索与 [Dynamo Planner][dynamo-planner] 都属于这一类。
 - **收益**：这是"直接求解主文 Level 0 中的目标函数"的做法，其他技术都只是局部改善。
 - **代价**：性能模型与负载模型都可能不准；负载变化后需要重新规划。
 - **适用**：容量规划、上线前的部署选型。
@@ -830,16 +830,16 @@ Supply 的问题有两类：**需求变化时 Supply 跟不上**（$T_{scale}$�
 
 `Recover · 丢失的工作` · B11 · Cluster Manager、Router、Scheduler、KV Manager、GPU Workers
 
-- **机制**：一个关键事实是：**生成的状态完全由 token 决定**。请求的全部状态 = prompt + 已生成的 token + 采样参数与随机数状态，KV 只是可以重算的缓存。因此恢复的基本做法是：把 prompt 与已输出的 token 一起作为新的输入，在另一个副本上重新 prefill，然后继续生成，并从上一次输出的位置衔接流式输出，避免重复。保存或复制 KV 只是加速恢复的一种选择（T3）。对于 spot 实例这类有预警的回收，[SpotServe][spotserve] 利用宽限期迁移状态，并根据剩余资源重新选择并行配置。
+- **机制**：一个关键事实是：**生成的状态完全由 token 决定**。请求的全部状态 = prompt + 已生成的 token + 采样参数与随机数状态，KV 只是可以重算的缓存。因此恢复的基本做法是：把 prompt 与已输出的 token 一起作为新的输入，在另一个 replica 上重新 prefill，然后继续生成，并从上一次输出的位置衔接流式输出，避免重复。保存或复制 KV 只是加速恢复的一种选择（T3）。对于 spot 实例这类有预警的回收，[SpotServe][spotserve] 利用宽限期迁移状态，并根据剩余资源重新选择并行配置。
 - **收益**：故障对用户透明，长生成与 agent 任务不必从头开始。
-- **代价**：重算需要时间；保存 KV 副本需要存储与带宽；客户端协议需要支持断点续传。
+- **代价**：重算需要时间；保存 KV replica 需要存储与带宽；客户端协议需要支持断点续传。
 - **适用**：长生成、agent 任务、使用 spot 实例的部署。
 
 #### Large-group Fault Tolerance *（补充）*
 
 `Recover · 故障影响范围` · B11 · Cluster Manager、GPU Workers
 
-- **机制**：TP / EP 组越大，任何一张卡的故障都会让整个副本不可用，故障的影响范围与组的大小成正比。相应的做法包括：通信库的超时与看门狗，检测 collective 的挂起；监控 GPU 的硬件错误并提前隔离；支持在缺少部分 rank 时重新分配专家、继续服务的弹性 EP。
+- **机制**：TP / EP 组越大，任何一张卡的故障都会让整个 replica 不可用，故障的影响范围与组的大小成正比。相应的做法包括：通信库的超时与看门狗，检测 collective 的挂起；监控 GPU 的硬件错误并提前隔离；支持在缺少部分 rank 时重新分配专家、继续服务的弹性 EP。
 - **收益**：降低大规模部署的故障影响范围与恢复时间。
 - **代价**：冗余与复杂度。
 - **适用**：wide EP 等大规模部署。

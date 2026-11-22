@@ -24,7 +24,7 @@ result.md：optimizing-llm-inference-systems.md 的完整笔记草稿（可直�
 
 本文换一个角度：**不枚举问题，而是枚举问题能够通过的"通道"**。
 
-无论场景多么复杂，Metrics 都只由少数几个物理关系决定：一步要多久、一步能装下多少请求、请求要排多久的队、此刻有多少副本可用。这些关系中的"项"是有限的。于是：
+无论场景多么复杂，Metrics 都只由少数几个物理关系决定：一步要多久、一步能装下多少请求、请求要排多久的队、此刻有多少 replica 可用。这些关系中的"项"是有限的。于是：
 
 - 任何具体问题，都是某一项成为了 binding constraint（**有限的瓶颈分类**）；
 - 任何优化技术，都是对某一项施加的某种变换（**有限的算子集合**）；
@@ -105,11 +105,11 @@ $$
 
 站在 Black Box 外面看，所有"问题"只有三种形态：
 
-| 形态                   | 定义                                               | 例子                                               |
-| ---------------------- | -------------------------------------------------- | -------------------------------------------------- |
-| 违约 (Violation)       | 某个 SLO 没有满足，Attainment < 1 − ε              | 高峰期 P99 TTFT 超过 2 s；流式输出偶尔卡顿 1 s     |
-| 浪费 (Inefficiency)    | SLO 满足了，但 Cost 过高 / 给定预算下 Goodput 过低 | GPU 利用率只有 20%；为了扛住峰值，平时闲置一半副本 |
-| 不可行 (Infeasibility) | 约束无法同时满足                                   | 模型权重放不进显存；任何 batch 下 TPOT 都高于目标  |
+| 形态                   | 定义                                               | 例子                                                   |
+| ---------------------- | -------------------------------------------------- | ------------------------------------------------------ |
+| 违约 (Violation)       | 某个 SLO 没有满足，Attainment < 1 − ε              | 高峰期 P99 TTFT 超过 2 s；流式输出偶尔卡顿 1 s         |
+| 浪费 (Inefficiency)    | SLO 满足了，但 Cost 过高 / 给定预算下 Goodput 过低 | GPU 利用率只有 20%；为了扛住峰值，平时闲置一半 replica |
+| 不可行 (Infeasibility) | 约束无法同时满足                                   | 模型权重放不进显存；任何 batch 下 TPOT 都高于目标      |
 
 这三种形态是有限的，但"为什么会违约 / 浪费 / 不可行"在 Black Box 层面是看不见的。要回答"为什么"，就必须打开黑盒，写出 Metrics 是怎样由有限个物理关系决定的。这正是 Level 1 的任务。
 
@@ -171,16 +171,16 @@ flowchart TB
 - Step Time：一个 Engine 执行一步要多久。它决定 TPOT，也决定 prefill 的耗时。
 - Memory Capacity：一步最多能同时容纳多少条请求，即 concurrency $b$ 的上限。
 - Queueing：请求在被服务之前要等多久。它主导高负载下的 TTFT。
-- Supply：此刻有多少副本真正可用。
+- Supply：此刻有多少 replica 真正可用。
 - Request Latency：把上面的量组装成 TTFT、TPOT 与 E2E。
 - Throughput & Cost：把上面的量组装成 Throughput 与 Cost。
 
 **Flows:**
 
 - Concurrency b：Memory Capacity 给出 $b$ 的上限。$b$ 同时影响 Step Time（要读的 KV、要算的 token）和 Throughput & Cost（每步产出的 token）。
-- Service rate μ：单副本每秒能完成的请求数，由 Step Time 与 $b$ 决定，即 Queueing 模型中的服务速率。显存不足正是经由这条边变成排队的。
+- Service rate μ：单个 replica 每秒能完成的请求数，由 Step Time 与 $b$ 决定，即 Queueing 模型中的服务速率。显存不足正是经由这条边变成排队的。
 - Ready replicas：Supply 决定总的 service rate，它与到达率一起决定利用率 $\rho$。
-- Replica time：成本按副本的占用时长计算。
+- Replica time：成本按 replica 的占用时长计算。
 
 Step Layer 描述**一个 Engine 的一步**，只与 Model、硬件以及这一步的 batch 有关；System Layer 描述**一段时间内的所有请求**，与 Workload 的到达过程、资源随时间的变化有关；Metrics Layer 把两者组装成最终的指标。
 
@@ -196,10 +196,10 @@ Step Layer 描述**一个 Engine 的一步**，只与 Model、硬件以及这一
 | $s_{kv}$                                    | 每 token 的 KV 字节数                                                               | Model（attention 形式、精度）          |
 | $C$、$B_{mem}$、$M$、$B_{net}$              | 峰值算力、显存带宽、显存容量、互联带宽                                              | Resources                              |
 | $b$、$n_p$、$c_i$                           | 一步中 decode 的请求数、prefill 的 token 数、请求 $i$ 的当前上下文长度              | 系统（调度）                           |
-| $t$                                         | 单副本内切分权重与 KV 的 GPU 数（如 TP 度）                                         | 系统（放置）                           |
+| $t$                                         | 单个 replica 内切分权重与 KV 的 GPU 数（如 TP 度）                                  | 系统（放置）                           |
 | $\tau$                                      | 每步平均产出的 token 数。普通自回归 $\tau=1$，Speculative Decoding 中 $\tau>1$      | 系统（解码算法）                       |
 | $\eta_c$、$\eta_m$、$\eta_{cap}$、$T_{ovh}$ | 算力利用率 (MFU)、带宽利用率 (MBU)、显存的有效利用率、非计算开销（调度、launch 等） | 系统（实现）                           |
-| $N_{ready}(t)$、$T_{scale}$、$N_{failed}$   | 就绪副本数、扩容所需的时间、失效副本数                                              | Resources + 控制面                     |
+| $N_{ready}(t)$、$T_{scale}$、$N_{failed}$   | 就绪 replica 数、扩容所需的时间、失效 replica 数                                    | Resources + 控制面                     |
 
 每 token 的 KV 字节数为 $s_{kv} = 2 \cdot n_{layer} \cdot n_{kv\_head} \cdot d_{head} \cdot b_{kv}$。以 Llama-3-70B 为例，$n_{layer}=80$，$n_{kv\_head}=8$（GQA），$d_{head}=128$，BF16 下 $s_{kv} = 2\times80\times8\times128\times2\ \text{B} = 320\ \text{KiB/token}$。一条 8K 上下文的请求就要约 2.5 GiB 的 KV。
 
@@ -255,7 +255,7 @@ $$
 
 - $\rho$：利用率，即到达率与有效 service rate $\mu_{eff}$ 之比。$\rho\to1$ 时等待时间发散。
 - $\mathbb{E}[S]$：一条请求的平均服务时间。
-- $\mu_{replica}$：单副本每秒能完成的请求数（忽略 prefill 的近似）。它把 Step Layer 与 System Layer 连接起来：显存不足 → $b$ 变小 → $\mu$ 变小 → $\rho$ 变大 → 排队变长。
+- $\mu_{replica}$：单个 replica 每秒能完成的请求数（忽略 prefill 的近似）。它把 Step Layer 与 System Layer 连接起来：显存不足 → $b$ 变小 → $\mu$ 变小 → $\rho$ 变大 → 排队变长。
 - 结论：**高利用率与低尾延迟天然矛盾**；突发（$c_a$）和长尾长度（$c_s$）都会放大排队。
 
 **Supply：可用的 service rate**
@@ -264,7 +264,7 @@ $$
 \mu_{eff}(t) = N_{ready}(t)\cdot\mu_{replica},\qquad N_{ready}(t) \approx N_{target}(t - T_{scale}) - N_{failed}(t)
 $$
 
-就绪副本数总是滞后于目标副本数 $T_{scale}$（申请机器、加载权重、编译、预热），并且会被故障随时扣减。
+就绪 replica 数总是滞后于目标 replica 数 $T_{scale}$（申请机器、加载权重、编译、预热），并且会被故障随时扣减。
 
 **Request Latency：组装 TTFT / TPOT / E2E**
 
@@ -287,25 +287,25 @@ $$
 \text{Throughput} \approx \sum_{j=1}^{N_{ready}(t)} \frac{b_j\cdot\tau}{T_{step,j}},\qquad \text{Cost per token} = \frac{\text{price}\cdot\int N(t)\,dt}{\text{tokens served}}
 $$
 
-其中 price 为单个副本单位时间的价格，$N(t)$ 为正在计费的副本数。注意计费的副本包括还没有就绪、正在启动的副本。
+其中 price 为单个 replica 单位时间的价格，$N(t)$ 为正在计费的 replica 数。注意计费的 replica 包括还没有就绪、正在启动的 replica。
 
 ### 1.3 有限的问题空间：瓶颈分类
 
 由六个关系可知，任何指标偏差最终都只能来自其中某一项占主导。这些项是**有限**的，于是我们得到一张有限的瓶颈分类表：
 
-| 编号 | 瓶颈                       | 主导项                           | 典型诊断信号                                                          | 可调的量                                                         |
-| ---- | -------------------------- | -------------------------------- | --------------------------------------------------------------------- | ---------------------------------------------------------------- |
-| B1   | Queueing 排队              | $T_{queue}$                      | TTFT 随负载非线性上升；prefill 本身耗时不变                           | $\lambda$、$c_a$、$c_s$、服务顺序、$\mu_{replica}$、$N_{ready}$  |
-| B2   | Compute-bound 算力         | compute 项 / $T_{prefill}$       | TTFT 与 $L_{in}$ 成正比，低负载下也高；MFU 高                         | $P_{act}$、计算精度、$\eta_c$、$C$、prefill 的切分               |
-| B3   | Bandwidth-bound 访存       | memory 项                        | TPOT 几乎不随 batch 变化；MBU 高                                      | $W$、$s_{kv}\sum c_i$、$\eta_m$、$B_{mem}$、$t$                  |
-| B4   | Capacity-bound 容量        | Memory Capacity 约束             | KV 使用率接近 100%、preemption 频繁、吞吐进入平台期；或模型根本放不下 | $W$、$s_{kv}$、$\eta_{cap}$、$\bar{c}$、$M$、$t$、接收与抢占策略 |
-| B5   | Communication-bound 通信   | $T_{comm}$ / $T_{xfer}$          | 加大并行度后时延不降反升；profiler 中 collective 占比高               | 并行方式、$B_{net}$、通信的实现与重叠                            |
-| B6   | Overhead-bound 开销        | $T_{ovh}$ / $T_{fe}$             | GPU 利用率低但 CPU 满载；timeline 上 kernel 之间有空隙                | CPU 侧的实现（调度、launch、tokenize、IPC）                      |
-| B7   | Interference 干扰          | TPOT 的条件期望                  | TPOT / ITL 出现与新请求到达同步的尖刺；某租户拖慢其他租户             | co-batched work（$n_p$ 的上限、阶段是否分离）                    |
-| B8   | Serial dependency 串行依赖 | 步数 $L_{out}/\tau$              | 低负载、资源空闲时 TPOT 依然无法降低                                  | $\tau$                                                           |
-| B9   | Redundancy 冗余            | 被重复执行的工作                 | 大量请求共享前缀但命中率低；被取消或被抢占的请求仍在消耗算力          | $L_{hit}$（缓存、路由、调度）、无效请求                          |
-| B10  | Imbalance 失衡             | 各副本 / 各 GPU 的 $\rho_j$ 不均 | 总资源够，但部分副本队列很长、部分空闲；expert 热点；P/D 比例失调     | 路由与放置                                                       |
-| B11  | Supply gap 供给缺口        | $N_{ready}(t)$                   | 突发时违约，几分钟后自行恢复；故障后恢复时间长                        | $T_{scale}$、$N_{failed}$ 及其检测与恢复时间                     |
+| 编号 | 瓶颈                       | 主导项                               | 典型诊断信号                                                           | 可调的量                                                         |
+| ---- | -------------------------- | ------------------------------------ | ---------------------------------------------------------------------- | ---------------------------------------------------------------- |
+| B1   | Queueing 排队              | $T_{queue}$                          | TTFT 随负载非线性上升；prefill 本身耗时不变                            | $\lambda$、$c_a$、$c_s$、服务顺序、$\mu_{replica}$、$N_{ready}$  |
+| B2   | Compute-bound 算力         | compute 项 / $T_{prefill}$           | TTFT 与 $L_{in}$ 成正比，低负载下也高；MFU 高                          | $P_{act}$、计算精度、$\eta_c$、$C$、prefill 的切分               |
+| B3   | Bandwidth-bound 访存       | memory 项                            | TPOT 几乎不随 batch 变化；MBU 高                                       | $W$、$s_{kv}\sum c_i$、$\eta_m$、$B_{mem}$、$t$                  |
+| B4   | Capacity-bound 容量        | Memory Capacity 约束                 | KV 使用率接近 100%、preemption 频繁、吞吐进入平台期；或模型根本放不下  | $W$、$s_{kv}$、$\eta_{cap}$、$\bar{c}$、$M$、$t$、接收与抢占策略 |
+| B5   | Communication-bound 通信   | $T_{comm}$ / $T_{xfer}$              | 加大并行度后时延不降反升；profiler 中 collective 占比高                | 并行方式、$B_{net}$、通信的实现与重叠                            |
+| B6   | Overhead-bound 开销        | $T_{ovh}$ / $T_{fe}$                 | GPU 利用率低但 CPU 满载；timeline 上 kernel 之间有空隙                 | CPU 侧的实现（调度、launch、tokenize、IPC）                      |
+| B7   | Interference 干扰          | TPOT 的条件期望                      | TPOT / ITL 出现与新请求到达同步的尖刺；某租户拖慢其他租户              | co-batched work（$n_p$ 的上限、阶段是否分离）                    |
+| B8   | Serial dependency 串行依赖 | 步数 $L_{out}/\tau$                  | 低负载、资源空闲时 TPOT 依然无法降低                                   | $\tau$                                                           |
+| B9   | Redundancy 冗余            | 被重复执行的工作                     | 大量请求共享前缀但命中率低；被取消或被抢占的请求仍在消耗算力           | $L_{hit}$（缓存、路由、调度）、无效请求                          |
+| B10  | Imbalance 失衡             | 各 replica / 各 GPU 的 $\rho_j$ 不均 | 总资源够，但部分 replica 队列很长、部分空闲；expert 热点；P/D 比例失调 | 路由与放置                                                       |
+| B11  | Supply gap 供给缺口        | $N_{ready}(t)$                       | 突发时违约，几分钟后自行恢复；故障后恢复时间长                         | $T_{scale}$、$N_{failed}$ 及其检测与恢复时间                     |
 
 **问题之间的关系。** 这些瓶颈并不独立，它们通过共享的量互相传导。下图画出了最重要的几条因果链：
 
@@ -339,7 +339,7 @@ flowchart LR
 
 - **Memory Capacity → Per-replica Throughput → Queueing → TTFT**：TTFT 超标的根因可能是 KV 容量（B4），而不是 prefill 太慢（B2）。只盯着 prefill 优化会找错方向。
 - **Interference ↔ Queueing**：为了保护 TPOT 而限制每步的 prefill 量（调度），会让等待队列变长，TTFT 随之上升。
-- **Locality ↔ Imbalance**：为了提高命中率把同前缀请求集中路由，会制造热点副本，使该副本 $\rho_j\to1$。
+- **Locality ↔ Imbalance**：为了提高命中率把同前缀请求集中路由，会制造热点 replica，使该 replica $\rho_j\to1$。
 - **Supply → Queueing**：$N_{ready}(t)$ 跟不上 $\lambda(t)$ 时，$\rho$ 暴涨，Queueing 模型中的 $1/(1-\rho)$ 让所有请求一起违约。
 
 所以诊断一个问题时，症状所在的项不一定就是根因所在的项，需要沿着这张图往上游追。
@@ -357,7 +357,7 @@ flowchart LR
 | Partition 切分    | 把一份工作切到多个资源 / 多个时间片      | 除以资源数（$W/t$），或给每步的工作设上限（$n_p \le$ budget）                  | TP / PP / EP / CP、Chunked Prefill                                   | 通信、同步、重复读取         |
 | Specialize 专用化 | 为不同类型的工作提供专门的资源或实现     | 把瓶颈不同的工作移出同一个 $\max$，消除 TPOT 条件期望中 co-batched work 的干扰 | P/D Disaggregation、Shape Specialization、异构 GPU 放置              | 碎片化、比例失调、灵活性下降 |
 | Reorder 重排      | 改变执行顺序与优先级                     | 不改变总工作量，只改变 $T_{queue}$ 在请求之间的分配（SJF 还能降低均值）        | Priority / SLO-aware Scheduling、Fair Scheduling、Preemption         | 饥饿、预测误差               |
-| Relocate 就近     | 把工作移到数据旁，或把数据移到工作旁     | 均衡各副本的 $\rho_j$，或增大 $L_{hit}$、减小 $T_{xfer}$                       | Cache-aware Routing、KV Transfer、Live Migration                     | 失衡、传输开销               |
+| Relocate 就近     | 把工作移到数据旁，或把数据移到工作旁     | 均衡各 replica 的 $\rho_j$，或增大 $L_{hit}$、减小 $T_{xfer}$                  | Cache-aware Routing、KV Transfer、Live Migration                     | 失衡、传输开销               |
 | Tier 分层         | 用更便宜、更慢的存储层级扩充容量         | 扩大**非活跃**状态可用的容量，代价是载入时间                                   | KV / Weight Offloading、Tiered Caching                               | 带宽与延迟                   |
 | Speculate 推测    | 预先做可能浪费的工作，打破依赖或隐藏延迟 | 增大 $\tau$，或提前开始等待 $T_{scale}$、载入时间                              | Speculative Decoding、Prefetching、Predictive Autoscaling            | 浪费的工作、预测错误         |
 | Provision 供给    | 改变资源的数量与类型                     | 增大 $C$、$B_{mem}$、$M$、$B_{net}$、$N$                                       | Scale-out、换用更大显存的 GPU、Warm Pools                            | 金钱                         |
@@ -381,18 +381,18 @@ flowchart LR
 
 由于不同的项共享同一些量（$b$、$W$、$s_{kv}$、$\rho$……），每个算子都有副作用。下面这些矛盾会反复出现，它们是 trade-off 分析的"不变量"：
 
-| 编号 | 矛盾                          | 说明                                                                                                     |
-| ---- | ----------------------------- | -------------------------------------------------------------------------------------------------------- |
-| T1   | Batch：吞吐 vs 单步时延       | 增大 $b$ 摊销了权重读取，但 KV 读取与计算随 $b$ 线性增长，越过拐点后 TPOT 上升，同时占用更多显存。       |
-| T2   | TTFT vs TPOT                  | Prefill 优先降低 TTFT，但会打断 decode；decode 优先保护 TPOT，但让新请求等待。                           |
-| T3   | Store vs Recompute            | 缓存 / 卸载节省计算但占用容量与带宽；重算节省容量但消耗算力。                                            |
-| T4   | Locality vs Balance           | 集中路由提高命中率，但制造热点。                                                                         |
-| T5   | Exactness vs Efficiency       | 近似变换降低工作量，但损失 Quality，需要单独的质量评估。                                                 |
-| T6   | Utilization vs Headroom       | 高 $\rho$ 降低成本，但Queueing 模型中的 $1/(1-\rho)$ 让尾延迟爆炸。为了 SLO 必须留余量，而余量就是成本。 |
-| T7   | Specialization vs Flexibility | 专用资源池 / 专用 kernel / 静态图提高效率，但带来资源碎片、需要随负载调整比例、shape padding。           |
-| T8   | Speculation 的浪费            | 用额外计算换取更少的串行步数或更低的等待；负载高时，被浪费的计算不再"免费"。                             |
-| T9   | Sharing vs Isolation          | 共享资源提高利用率（统计复用），但带来干扰与公平性问题。                                                 |
-| T10  | Granularity 粒度              | 切分越细，单个资源的负载越小，但通信、同步与调度开销越大（TP 度、chunk 大小、block 大小、副本粒度）。    |
+| 编号 | 矛盾                          | 说明                                                                                                      |
+| ---- | ----------------------------- | --------------------------------------------------------------------------------------------------------- |
+| T1   | Batch：吞吐 vs 单步时延       | 增大 $b$ 摊销了权重读取，但 KV 读取与计算随 $b$ 线性增长，越过拐点后 TPOT 上升，同时占用更多显存。        |
+| T2   | TTFT vs TPOT                  | Prefill 优先降低 TTFT，但会打断 decode；decode 优先保护 TPOT，但让新请求等待。                            |
+| T3   | Store vs Recompute            | 缓存 / 卸载节省计算但占用容量与带宽；重算节省容量但消耗算力。                                             |
+| T4   | Locality vs Balance           | 集中路由提高命中率，但制造热点。                                                                          |
+| T5   | Exactness vs Efficiency       | 近似变换降低工作量，但损失 Quality，需要单独的质量评估。                                                  |
+| T6   | Utilization vs Headroom       | 高 $\rho$ 降低成本，但Queueing 模型中的 $1/(1-\rho)$ 让尾延迟爆炸。为了 SLO 必须留余量，而余量就是成本。  |
+| T7   | Specialization vs Flexibility | 专用资源池 / 专用 kernel / 静态图提高效率，但带来资源碎片、需要随负载调整比例、shape padding。            |
+| T8   | Speculation 的浪费            | 用额外计算换取更少的串行步数或更低的等待；负载高时，被浪费的计算不再"免费"。                              |
+| T9   | Sharing vs Isolation          | 共享资源提高利用率（统计复用），但带来干扰与公平性问题。                                                  |
+| T10  | Granularity 粒度              | 切分越细，单个资源的负载越小，但通信、同步与调度开销越大（TP 度、chunk 大小、block 大小、replica 粒度）。 |
 
 把这些矛盾放在一起看，可以抽出一条贯穿全文的原则：
 
@@ -462,7 +462,7 @@ flowchart TB
 | KV 使用率接近 100%，preemption 计数高，吞吐进入平台期 | B4                   |
 | GPU 利用率低、CPU 满载，timeline 上 kernel 之间有空隙 | B6                   |
 | 加大 TP 度后 TPOT 不降反升                            | B5                   |
-| 部分副本队列很长、部分副本空闲                        | B10                  |
+| 部分 replica 队列很长、部分 replica 空闲              | B10                  |
 | 流量突增时违约，几分钟后自行恢复                      | B11                  |
 | 低负载、资源空闲时 TPOT 仍高于目标                    | B8（叠加 B3）        |
 
@@ -495,7 +495,7 @@ flowchart TB
 
 ### 3.1 Improving Request-level Latency
 
-> **场景**：一个基于 Llama-3-8B 的 RAG 问答服务，单副本单卡，流式输出，部分请求要求 JSON 格式输出。SLO 为 P99 TTFT ≤ 1 s。监控显示 P50 TTFT 约 350 ms，但 Engine 日志中 prefill 平均只用 60 ms；高峰期部分请求的 TTFT 超过 10 s，客户端大量超时重试；JSON 请求的 TPOT 比普通请求高约 40%。
+> **场景**：一个基于 Llama-3-8B 的 RAG 问答服务，单个 replica、单卡，流式输出，部分请求要求 JSON 格式输出。SLO 为 P99 TTFT ≤ 1 s。监控显示 P50 TTFT 约 350 ms，但 Engine 日志中 prefill 平均只用 60 ms；高峰期部分请求的 TTFT 超过 10 s，客户端大量超时重试；JSON 请求的 TPOT 比普通请求高约 40%。
 
 **1. Problem**
 
@@ -553,7 +553,7 @@ flowchart TB
 
 ### 3.2 Managing Prefill–Decode Interference
 
-> **场景**：Llama-3-70B，4×H100（TP4），一个副本同时服务两类请求：80% 是短对话（$L_{in}\approx500$），20% 是文档问答（$L_{in}\approx8\text{K}$）。SLO：P99 TPOT ≤ 50 ms，P99 TTFT ≤ 3 s。已经启用了 continuous batching。观测：TPOT 的 P50 约 14 ms，但 ITL 的 P99 出现约 600 ms 的尖刺，并且与文档请求的到达时刻同步。
+> **场景**：Llama-3-70B，4×H100（TP4），一个 replica 同时服务两类请求：80% 是短对话（$L_{in}\approx500$），20% 是文档问答（$L_{in}\approx8\text{K}$）。SLO：P99 TPOT ≤ 50 ms，P99 TTFT ≤ 3 s。已经启用了 continuous batching。观测：TPOT 的 P50 约 14 ms，但 ITL 的 P99 出现约 600 ms 的尖刺，并且与文档请求的到达时刻同步。
 
 **1. Problem**
 
@@ -628,7 +628,7 @@ continuous batching 把新到达的文档请求的整段 prefill 塞进了某一
 - 减少 $s_{kv}$ 的技术同时缓解 B4 与 B3；
 - 扩大容量的技术（增加显存、Tier）只缓解 B4，而增大 $b$ 会让 $T_{step}$ 随之上升（T1）。
 
-关于 preemption：prompt 12K、输出会增长到 16K，乐观接收后，KV 不够时就要抢占。用 1.5 中的比值判断：重算一个 14K 上下文需要整个副本约 1 s 的算力（期间所有人都被拖慢），而通过 4 条 PCIe 换出 4.6 GB 的 KV 只需约 23 ms。
+关于 preemption：prompt 12K、输出会增长到 16K，乐观接收后，KV 不够时就要抢占。用 1.5 中的比值判断：重算一个 14K 上下文需要整个 replica 约 1 s 的算力（期间所有人都被拖慢），而通过 4 条 PCIe 换出 4.6 GB 的 KV 只需约 23 ms。
 
 可调的量：$s_{kv}$、$\eta_{cap}$、$W$、接收与抢占策略、显存总量 $Mt$。
 
@@ -671,7 +671,7 @@ continuous batching 把新到达的文档请求的整段 prefill 塞进了某一
 
 ### 3.4 Reusing Computation Across Requests
 
-> **场景**：一个客服 agent 服务。每条请求 = 约 3K token 的 system prompt 与工具定义（所有请求相同）+ 多轮对话历史（逐渐增长到约 10K）+ 本轮用户消息（约 100 token）。8 个 Llama-3-8B 副本（各一张 H100），round-robin 路由。观测：prefix cache 命中率只有约 35%，而理论上可复用的比例超过 90%；P50 TTFT 约 400 ms。
+> **场景**：一个客服 agent 服务。每条请求 = 约 3K token 的 system prompt 与工具定义（所有请求相同）+ 多轮对话历史（逐渐增长到约 10K）+ 本轮用户消息（约 100 token）。8 个 Llama-3-8B replica（各一张 H100），round-robin 路由。观测：prefix cache 命中率只有约 35%，而理论上可复用的比例超过 90%；P50 TTFT 约 400 ms。
 
 **1. Problem**
 
@@ -681,8 +681,8 @@ continuous batching 把新到达的文档请求的整段 prefill 塞进了某一
 
 - 10K prompt 在 8B 模型上的 prefill 约 0.39 s；如果只计算新增的约 400 token（本轮消息加上一轮的输出），只需约 13 ms。理论上 TTFT 可以降低一个数量级以上。→ **B9**
 - 为什么命中率只有 35%？
-  - **路由**：round-robin 下，同一会话的下一轮只有 1/8 的概率回到原副本。system prompt 在每个副本上都能命中，但对话历史基本命中不了：$(3\text{K} + 7\text{K}/8)/10\text{K}\approx39\%$，与观测一致。
-  - **容量**：用户两轮之间通常间隔一到几分钟。每个副本的 HBM 能留下约 43 万 token 的 KV，而它同时有约 200 个活跃会话、平均 8K 上下文，总计 160 万 token。即使路由正确，缓存也可能在下一轮到来前被淘汰。
+  - **路由**：round-robin 下，同一会话的下一轮只有 1/8 的概率回到原 replica。system prompt 在每个 replica 上都能命中，但对话历史基本命中不了：$(3\text{K} + 7\text{K}/8)/10\text{K}\approx39\%$，与观测一致。
+  - **容量**：用户两轮之间通常间隔一到几分钟。每个 replica 的 HBM 能留下约 43 万 token 的 KV，而它同时有约 200 个活跃会话、平均 8K 上下文，总计 160 万 token。即使路由正确，缓存也可能在下一轮到来前被淘汰。
   - **调度**：FCFS 调度不考虑缓存是否还"热"。
 
 可调的量：$L_{hit}$，它由路由、缓存容量（包括下级存储）与调度顺序共同决定。
@@ -691,13 +691,13 @@ continuous batching 把新到达的文档请求的整段 prefill 塞进了某一
 
 | 技术                                                | 算子 · 作用的项            | 作用                                                  |
 | --------------------------------------------------- | -------------------------- | ----------------------------------------------------- |
-| Cache-aware Routing（会话亲和 + 前缀树 + 负载阈值） | Relocate · $L_{hit}$       | 同一会话回到持有其 KV 的副本                          |
+| Cache-aware Routing（会话亲和 + 前缀树 + 负载阈值） | Relocate · $L_{hit}$       | 同一会话回到持有其 KV 的 replica                      |
 | Hierarchical KV Caching（CPU DRAM / NVMe）          | Tier · $L_{hit}$           | 覆盖用户的思考时间；1.6M token 约 200 GB，放得进 DRAM |
 | KV Prefetching                                      | Speculate · 载入时间       | 请求排队时就开始从 DRAM 载入                          |
 | Cache-aware Scheduling                              | Reorder · $L_{hit}$        | 显存紧张时，让命中的请求在缓存被淘汰前执行            |
 | Program-level Scheduling / 工具调用期间的 KV 保留   | Reorder + Tier · $L_{hit}$ | agent 轨迹的前缀不在工具调用期间被淘汰                |
 | Cascade Attention                                   | Eliminate · memory 项      | 并发请求共享的 3K system prompt 的 KV 只读一次        |
-| Shared KV Store                                     | Tier · $L_{hit}$           | 任何副本都能取到历史 KV，降低对亲和路由的依赖         |
+| Shared KV Store                                     | Tier · $L_{hit}$           | 任何 replica 都能取到历史 KV，降低对亲和路由的依赖    |
 | Live Request Migration                              | Relocate · $\rho_j$        | 亲和路由造成失衡时纠偏                                |
 | Response Cache                                      | Eliminate · 整个请求       | 完全相同的 FAQ 问题直接返回                           |
 
@@ -705,7 +705,7 @@ continuous batching 把新到达的文档请求的整段 prefill 塞进了某一
 
 **4. Trade-offs**
 
-- T4：会话亲和会制造热点，例如某个大客户的会话集中在少数副本上。需要负载阈值，超过阈值时退回 load-aware 路由，接受一次缓存未命中。
+- T4：会话亲和会制造热点，例如某个大客户的会话集中在少数 replica 上。需要负载阈值，超过阈值时退回 load-aware 路由，接受一次缓存未命中。
 - T3：DRAM 层消耗 PCIe 带宽与主机内存。
 - Router 的前缀索引可能过时（以为命中，实际已被淘汰），需要 KV Events 与容错（未命中就本地 prefill）。
 - Cache-aware Scheduling 可能让未命中的请求等待更久，需要与等待时间结合。
@@ -713,14 +713,14 @@ continuous batching 把新到达的文档请求的整段 prefill 塞进了某一
 **5. Evaluation**
 
 - 用真实的会话 trace 回放，**保留真实的轮间间隔分布**，否则会严重高估命中率。
-- 扫描 路由策略 × 缓存容量，观察命中率、P50 / P99 TTFT、各副本队列长度的 max / mean。
-- 敏感性分析：副本数（随机路由下，命中率随副本数增加而下降）、轮间间隔。
+- 扫描 路由策略 × 缓存容量，观察命中率、P50 / P99 TTFT、各 replica 队列长度的 max / mean。
+- 敏感性分析：replica 数（随机路由下，命中率随 replica 数增加而下降）、轮间间隔。
 
 **6. Decision**
 
-- 采用会话亲和的 cache-aware routing，并设置负载阈值（例如某副本队列超过平均值的 2 倍时退回）。
+- 采用会话亲和的 cache-aware routing，并设置负载阈值（例如某个 replica 的队列超过平均值的 2 倍时退回）。
 - 为每个节点配置 DRAM 层，容量按"活跃会话数 × P90 上下文长度"计算，并在路由时触发预取。
-- 只有在副本经常扩缩容或需要重新平衡（亲和关系经常被打破）时，才引入跨副本的 Shared KV Store。
+- 只有在 replica 经常扩缩容或需要重新平衡（亲和关系经常被打破）时，才引入跨 replica 的 Shared KV Store。
 
 ### 3.5 Eliminating Runtime Overhead
 
@@ -827,7 +827,7 @@ BF16 权重约 140 GB：在 2×H100 上，每张卡只剩约 5 GB 给 KV，总�
 
 ### 3.7 Accelerating Autoregressive Decoding
 
-> **场景**：IDE 中的代码补全，Llama-3-70B，TP4。每个副本的并发很低（$b$ 约 4–8）。SLO：200 token 的补全在 1.5 s 内完成，即 TPOT 需要在 6 ms 左右。观测：TPOT 约 13 ms，GPU 的算力利用率只有百分之几。
+> **场景**：IDE 中的代码补全，Llama-3-70B，TP4。每个 replica 的并发很低（$b$ 约 4–8）。SLO：200 token 的补全在 1.5 s 内完成，即 TPOT 需要在 6 ms 左右。观测：TPOT 约 13 ms，GPU 的算力利用率只有百分之几。
 
 **1. Problem**
 
@@ -911,7 +911,7 @@ T8 是这里的核心：推测只有在算力有余量时才是免费的。考�
 
 如果把规模扩大到上百张卡：例如 144 个 rank、每个 rank 的 batch 为 128，加上 32 个冗余专家，每个专家每步约有 $18432\times8/288\approx512$ 个 token，算术强度越过拐点，专家 GEMM 变成 compute-bound。这就是 wide EP 的核心收益。DeepSeek 公开的推理系统中，prefill 与 decode 分别使用了不同规模的 EP，decode 达到上百张卡，并配合冗余专家与双 micro-batch 重叠。[DeepSeek Inference System][deepseek-infra]
 
-**Dense 模型的简化版本**：70B 模型在 8 张卡上，TP8 与 2×TP4 怎么选？TP8 的 TPOT 下限约 5.2 ms，且一份权重对应约 460 GB 的 KV 空间；2×TP4 每个副本的 TPOT 下限约 10.4 ms，总 KV 空间约 320 GB，但没有 8 卡 all-reduce 的开销，每卡吞吐通常更高。前者用于时延优先，后者用于吞吐优先。
+**Dense 模型的简化版本**：70B 模型在 8 张卡上，TP8 与 2×TP4 怎么选？TP8 的 TPOT 下限约 5.2 ms，且一份权重对应约 460 GB 的 KV 空间；2×TP4 每个 replica 的 TPOT 下限约 10.4 ms，总 KV 空间约 320 GB，但没有 8 卡 all-reduce 的开销，每卡吞吐通常更高。前者用于时延优先，后者用于吞吐优先。
 
 **4. Trade-offs**
 
@@ -1007,16 +1007,16 @@ T8 是这里的核心：推测只有在算力有余量时才是免费的。考�
 
 **3. Candidate Techniques**
 
-| 技术                                                | 算子 · 作用的项                | 作用                                        |
-| --------------------------------------------------- | ------------------------------ | ------------------------------------------- |
-| Multi-LoRA Serving（adapter 分页 + SGMV 类 kernel） | Amortize · $W$                 | 200 个 adapter 合并到少数几个基础模型副本上 |
-| Adapter-aware Routing                               | Relocate · adapter 命中        | 请求优先发往已加载对应 adapter 的副本       |
-| Multi-model Placement（统计复用）                   | Amortize · 峰值余量            | 峰值时段不同的模型共享 GPU                  |
-| 模型休眠 / 快速加载                                 | Tier · $W$ 的驻留              | 冷门模型不常驻显存                          |
-| Priority Scheduling + Preemption                    | Reorder · $T_{queue}$ 的分配   | 交互流量优先，批量请求可被抢占              |
-| Token-based Fair Scheduling（VTC）                  | Reorder · 租户间的 $T_{queue}$ | 同一优先级内，按 token 服务量保证租户公平   |
-| 每租户配额（Admission Control）                     | Shape · $\lambda$              | 在入口处限制单个租户的突发                  |
-| Heterogeneity-aware Routing                         | Relocate · 单位成本            | 批量任务发往更便宜或更旧的 GPU              |
+| 技术                                                | 算子 · 作用的项                | 作用                                             |
+| --------------------------------------------------- | ------------------------------ | ------------------------------------------------ |
+| Multi-LoRA Serving（adapter 分页 + SGMV 类 kernel） | Amortize · $W$                 | 200 个 adapter 合并到少数几个基础模型 replica 上 |
+| Adapter-aware Routing                               | Relocate · adapter 命中        | 请求优先发往已加载对应 adapter 的 replica        |
+| Multi-model Placement（统计复用）                   | Amortize · 峰值余量            | 峰值时段不同的模型共享 GPU                       |
+| 模型休眠 / 快速加载                                 | Tier · $W$ 的驻留              | 冷门模型不常驻显存                               |
+| Priority Scheduling + Preemption                    | Reorder · $T_{queue}$ 的分配   | 交互流量优先，批量请求可被抢占                   |
+| Token-based Fair Scheduling（VTC）                  | Reorder · 租户间的 $T_{queue}$ | 同一优先级内，按 token 服务量保证租户公平        |
+| 每租户配额（Admission Control）                     | Shape · $\lambda$              | 在入口处限制单个租户的突发                       |
+| Heterogeneity-aware Routing                         | Relocate · 单位成本            | 批量任务发往更便宜或更旧的 GPU                   |
 
 估算 adapter 的大小：rank 16、作用于 8B 模型全部 linear 层的 LoRA，参数约 4,200 万，BF16 约 84 MB。200 个 adapter 约 17 GB，完全可以放在 CPU 内存中，热门的几十个常驻显存。
 
@@ -1043,7 +1043,7 @@ T8 是这里的核心：推测只有在算力有余量时才是免费的。考�
 
 ### 3.11 Handling Dynamic Workloads
 
-> **场景**：一个消费级聊天应用，流量有约 4 倍的日内峰谷差，还有不可预测的突发（例如被社交媒体转发后，2 分钟内流量涨到 3 倍）。每个副本是 70B、TP4。观测：日常高峰靠定时扩容可以应付，但每次突发都会带来 5–10 分钟的 SLO 违约；如果按突发预留容量，成本翻倍。
+> **场景**：一个消费级聊天应用，流量有约 4 倍的日内峰谷差，还有不可预测的突发（例如被社交媒体转发后，2 分钟内流量涨到 3 倍）。每个 replica 是 70B、TP4。观测：日常高峰靠定时扩容可以应付，但每次突发都会带来 5–10 分钟的 SLO 违约；如果按突发预留容量，成本翻倍。
 
 **1. Problem**
 
@@ -1087,7 +1087,7 @@ $$
 N_{warm} \approx \frac{\text{max demand growth within } T_{scale}}{\mu_{replica}}
 $$
 
-$T_{scale}$ 越短，需要的 Warm Pool 越小。所以应该**先缩短 $T_{scale}$（纯工程改进），再决定预留多少**。例如流量 2 分钟内从 10 个副本的量涨到 30 个：$T_{scale}=8$ min 时，需要预先准备 20 个副本；$T_{scale}$ 降到 1 min 以内时，大约只需要 10 个。
+$T_{scale}$ 越短，需要的 Warm Pool 越小。所以应该**先缩短 $T_{scale}$（纯工程改进），再决定预留多少**。例如流量 2 分钟内从 10 个 replica 的量涨到 30 个：$T_{scale}=8$ min 时，需要预先准备 20 个 replica；$T_{scale}$ 降到 1 min 以内时，大约只需要 10 个。
 
 **4. Trade-offs**
 
@@ -1112,7 +1112,7 @@ $T_{scale}$ 越短，需要的 Warm Pool 越小。所以应该**先缩短 $T_{sc
 
 ### 3.12 Maintaining Service Reliability
 
-> **场景**：一个由数十个节点组成的推理集群，副本为 TP8。某天一张 GPU 出现硬件错误，进程卡在 NCCL all-reduce 中，并没有崩溃。心跳由一个独立线程发送，所以 Discovery 一直显示该副本就绪，Router 继续向它发送请求。直到 10 分钟后人工介入，期间约 300 个在途请求全部丢失（其中一些是已经生成了 2 万 token 的 agent 长任务），客户端从头重试，又给其他副本带来一波负载高峰。
+> **场景**：一个由数十个节点组成的推理集群，replica 为 TP8。某天一张 GPU 出现硬件错误，进程卡在 NCCL all-reduce 中，并没有崩溃。心跳由一个独立线程发送，所以 Discovery 一直显示该 replica 就绪，Router 继续向它发送请求。直到 10 分钟后人工介入，期间约 300 个在途请求全部丢失（其中一些是已经生成了 2 万 token 的 agent 长任务），客户端从头重试，又给其他 replica 带来一波负载高峰。
 
 **1. Problem**
 
@@ -1120,10 +1120,10 @@ $T_{scale}$ 越短，需要的 Warm Pool 越小。所以应该**先缩短 $T_{sc
 
 **2. Classification**
 
-- **Supply 减少**：一个副本失效，$N_{ready}$ 下降。→ **B11**
+- **Supply 减少**：一个 replica 失效，$N_{ready}$ 下降。→ **B11**
 - **检测缺口**：liveness（进程活着）≠ readiness（可以接单）≠ progress（真的在推进）。心跳线程活着，但调度循环已经卡住，系统用了错误的信号判断可用性。
 - **状态丢失**：在途请求从头重试，已经完成的生成全部重做。→ **B9**
-- **级联**：重试风暴让其他副本 $\rho$ 上升。→ **B1**
+- **级联**：重试风暴让其他 replica $\rho$ 上升。→ **B1**
 
 大规模集群中这并不罕见：公开报告显示，上万张 GPU 的训练集群平均每几个小时就会出现一次意外中断。[Llama 3][llama3] TP / EP 组越大，一张卡的故障影响的范围就越大。
 
@@ -1131,26 +1131,26 @@ $T_{scale}$ 越短，需要的 Warm Pool 越小。所以应该**先缩短 $T_{sc
 
 **3. Candidate Techniques**
 
-| 技术                                                                  | 算子 · 作用的项           | 作用                                   |
-| --------------------------------------------------------------------- | ------------------------- | -------------------------------------- |
-| 基于进度的 Readiness Probe（如最近 N 秒完成的 step 数、合成探测请求） | Recover · 检测时间        | 检测"活着但不推进"                     |
-| NCCL 超时与看门狗                                                     | Recover · 检测时间        | 把挂起变成可检测的崩溃                 |
-| Leases（心跳来自调度循环本身，而不是独立线程）                        | Recover · 检测时间        | 卡住的实例无法续租，租约过期后自动下线 |
-| List/Watch                                                            | Recover · 传播延迟        | 下线信息快速传到所有 Router            |
-| Router 的被动健康检查（连续超时则剔除）、尚未输出的请求换副本重试     | Recover · 检测时间        | 不依赖 Discovery 的第二道防线          |
-| Stateful Recovery（prompt + 已输出 token 重新 prefill）               | Recover · 丢失的工作      | 在其他副本上从断点继续生成             |
-| Shared KV Store / Prefix Caching                                      | Tier · 恢复时的 $L_{hit}$ | 恢复时载入 KV，而不是重算              |
-| Graceful Shutdown、Live Migration                                     | Recover · 计划内下线      | 计划内事件（升级、spot 回收）不丢请求  |
-| Fast Model Loading、Warm Spare                                        | Provision · $N_{ready}$   | 尽快恢复容量                           |
-| Admission Control、客户端重试预算                                     | Shape · $\lambda$         | 防止容量下降引发级联过载               |
-| Large-group Fault Tolerance（缩小组、弹性 EP）                        | Recover · 故障影响范围    | 缩小故障影响范围                       |
+| 技术                                                                   | 算子 · 作用的项           | 作用                                   |
+| ---------------------------------------------------------------------- | ------------------------- | -------------------------------------- |
+| 基于进度的 Readiness Probe（如最近 N 秒完成的 step 数、合成探测请求）  | Recover · 检测时间        | 检测"活着但不推进"                     |
+| NCCL 超时与看门狗                                                      | Recover · 检测时间        | 把挂起变成可检测的崩溃                 |
+| Leases（心跳来自调度循环本身，而不是独立线程）                         | Recover · 检测时间        | 卡住的实例无法续租，租约过期后自动下线 |
+| List/Watch                                                             | Recover · 传播延迟        | 下线信息快速传到所有 Router            |
+| Router 的被动健康检查（连续超时则剔除）、尚未输出的请求换 replica 重试 | Recover · 检测时间        | 不依赖 Discovery 的第二道防线          |
+| Stateful Recovery（prompt + 已输出 token 重新 prefill）                | Recover · 丢失的工作      | 在其他 replica 上从断点继续生成        |
+| Shared KV Store / Prefix Caching                                       | Tier · 恢复时的 $L_{hit}$ | 恢复时载入 KV，而不是重算              |
+| Graceful Shutdown、Live Migration                                      | Recover · 计划内下线      | 计划内事件（升级、spot 回收）不丢请求  |
+| Fast Model Loading、Warm Spare                                         | Provision · $N_{ready}$   | 尽快恢复容量                           |
+| Admission Control、客户端重试预算                                      | Shape · $\lambda$         | 防止容量下降引发级联过载               |
+| Large-group Fault Tolerance（缩小组、弹性 EP）                         | Recover · 故障影响范围    | 缩小故障影响范围                       |
 
-Stateful Recovery 有一个很自然的落点：**Frontend**。它本来就记录着 prompt 与已经流式输出的所有 token。Engine 失效后，Frontend 把"prompt + 已输出的 token"作为新的输入、把剩余的 max_tokens 作为新的上限，重新派发到其他副本，客户端看到的只是一次短暂的停顿。如果有 Shared KV Store，新副本可以直接载入 KV；否则就重算。按 3.3 中 70B / TP4 的估算，2 万 token 的上下文重算约需 1.7 s，而从头生成 2 万 token 需要数分钟。
+Stateful Recovery 有一个很自然的落点：**Frontend**。它本来就记录着 prompt 与已经流式输出的所有 token。Engine 失效后，Frontend 把"prompt + 已输出的 token"作为新的输入、把剩余的 max_tokens 作为新的上限，重新派发到其他 replica，客户端看到的只是一次短暂的停顿。如果有 Shared KV Store，新 replica 可以直接载入 KV；否则就重算。按 3.3 中 70B / TP4 的估算，2 万 token 的上下文重算约需 1.7 s，而从头生成 2 万 token 需要数分钟。
 
 **4. Trade-offs**
 
-- 健康检查过于敏感会误杀正常但繁忙的副本（例如正在处理一个很长的 prefill），这需要合理的阈值。
-- 重算需要时间与算力；保存 KV 副本需要存储与带宽。
+- 健康检查过于敏感会误杀正常但繁忙的 replica（例如正在处理一个很长的 prefill），这需要合理的阈值。
+- 重算需要时间与算力；保存 KV replica 需要存储与带宽。
 - 断点续传要求客户端协议支持。
 - 缩小 TP / EP 组可以缩小故障影响范围，但会降低效率（T10）。
 - N+1 冗余是持续的成本。
@@ -1188,7 +1188,7 @@ Stateful Recovery 有一个很自然的落点：**Frontend**。它本来就记�
 于是对策几乎可以直接"推导"出来：
 
 1. **Step Time 与 $\tau$**：Speculative Decoding（推理文本中有大量可预测的片段）、FP8 / FP4 权重与 FP8 KV。还可以研究对思维链部分做 KV 压缩（T5，需要评估质量）。
-2. **Memory Capacity 与调度**：按预测长度保守地接收请求，预留增长空间；抢占使用 swap 而不是 recompute；必要时用 Live Migration 在副本之间平衡长请求。
+2. **Memory Capacity 与调度**：按预测长度保守地接收请求，预留增长空间；抢占使用 swap 而不是 recompute；必要时用 Live Migration 在 replica 之间平衡长请求。
 3. **放置**：重新评估 P/D 分离。prefill 占比小时，分离的收益可能不足以抵消其复杂度。
 4. **Supply**：长请求让 Stateful Recovery 与 Graceful Shutdown（排空可能需要几分钟）变得重要，迁移比等待更可行。
 
