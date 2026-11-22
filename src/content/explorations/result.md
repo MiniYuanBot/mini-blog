@@ -120,10 +120,10 @@ $$
 Black Box 只告诉我们 Metrics 依赖于 Workload、Model、Resources 与系统本身，却没有说明**怎样**依赖。下面直接写出这种依赖：请求的时延、集群的吞吐与成本，都可以由六个近似的物理关系拼出来。
 
 $$
-\text{Metrics}=F\big(\ \underbrace{T_{step}}_{\text{单步时间}},\ \underbrace{b_{max}}_{\text{显存容量}},\ \underbrace{T_{queue}}_{\text{排队}},\ \underbrace{N_{ready}(t)}_{\text{供给}}\ \big)
+\text{Metrics}=F\big(\ \underbrace{T_{step}}_{\text{Step Time}},\ \underbrace{b_{max}}_{\text{Memory Capacity}},\ \underbrace{T_{queue}}_{\text{Queueing}},\ \underbrace{N_{ready}(t)}_{\text{Supply}}\ \big)
 $$
 
-$F$ 本身由**请求时延**与**吞吐与成本**两组关系给出，它们把中间量组装成 Level 0 中的指标；$F$ 的四个输入则各自由一个模型决定。六个关系可以分成三层：
+$F$ 本身由 **Request Latency** 与 **Throughput & Cost** 两组关系给出，它们把中间量组装成 Level 0 中的指标；$F$ 的四个输入则各自由一个模型决定。六个关系可以分成三层：
 
 ```mermaid
 ---
@@ -134,19 +134,19 @@ flowchart TB
     MD[Model]
     RS[Resources]
 
-    subgraph Step["单步层"]
-        ST[单步时间]
-        MC[显存容量]
+    subgraph Step["Step Layer"]
+        ST[Step Time]
+        MC[Memory Capacity]
     end
 
-    subgraph Sys["系统层"]
-        Q[排队]
-        S[供给]
+    subgraph Sys["System Layer"]
+        Q[Queueing]
+        S[Supply]
     end
 
-    subgraph Out["指标层"]
-        L[请求时延]
-        TC[吞吐与成本]
+    subgraph Out["Metrics Layer"]
+        L[Request Latency]
+        TC["Throughput & Cost"]
     end
 
     MD --> Step
@@ -154,35 +154,35 @@ flowchart TB
     WL --> Sys
     RS --> Sys
 
-    MC -->|"并发 b"| ST
-    ST -->|"服务能力 μ"| Q
-    S -->|"就绪副本数"| Q
+    MC -->|"Concurrency b"| ST
+    ST -->|"Service rate μ"| Q
+    S -->|"Ready replicas"| Q
     ST -->|"T_step"| L
     Q -->|"T_queue"| L
     ST -->|"T_step"| TC
-    MC -->|"并发 b"| TC
-    S -->|"副本时长"| TC
+    MC -->|"Concurrency b"| TC
+    S -->|"Replica time"| TC
     L --> M[Metrics]
     TC --> M
 ```
 
 **Nodes:**
 
-- 单步时间 (Step Time)：一个 Engine 执行一步要多久。它决定 TPOT，也决定 prefill 的耗时。
-- 显存容量 (Memory Capacity)：一步最多能同时容纳多少条请求，即并发 $b$ 的上限。
-- 排队 (Queueing)：请求在被服务之前要等多久。它主导高负载下的 TTFT。
-- 供给 (Supply)：此刻有多少副本真正可用。
-- 请求时延 (Request Latency)：把上面的量组装成 TTFT、TPOT 与 E2E。
-- 吞吐与成本 (Throughput & Cost)：把上面的量组装成 Throughput 与 Cost。
+- Step Time：一个 Engine 执行一步要多久。它决定 TPOT，也决定 prefill 的耗时。
+- Memory Capacity：一步最多能同时容纳多少条请求，即 concurrency $b$ 的上限。
+- Queueing：请求在被服务之前要等多久。它主导高负载下的 TTFT。
+- Supply：此刻有多少副本真正可用。
+- Request Latency：把上面的量组装成 TTFT、TPOT 与 E2E。
+- Throughput & Cost：把上面的量组装成 Throughput 与 Cost。
 
 **Flows:**
 
-- 并发 b：显存容量给出 $b$ 的上限。$b$ 同时影响单步时间（要读的 KV、要算的 token）和吞吐（每步产出的 token）。
-- 服务能力 μ：单副本每秒能完成的请求数，由单步时间与 $b$ 决定，是排队模型中的服务速率。显存不足正是经由这条边变成排队的。
-- 就绪副本数：供给决定总的服务能力，它与到达率一起决定利用率 $\rho$。
-- 副本时长：成本按副本的占用时长计算。
+- Concurrency b：Memory Capacity 给出 $b$ 的上限。$b$ 同时影响 Step Time（要读的 KV、要算的 token）和 Throughput & Cost（每步产出的 token）。
+- Service rate μ：单副本每秒能完成的请求数，由 Step Time 与 $b$ 决定，即 Queueing 模型中的服务速率。显存不足正是经由这条边变成排队的。
+- Ready replicas：Supply 决定总的 service rate，它与到达率一起决定利用率 $\rho$。
+- Replica time：成本按副本的占用时长计算。
 
-单步层描述**一个 Engine 的一步**，只与 Model、硬件以及这一步的 batch 有关；系统层描述**一段时间内的所有请求**，与 Workload 的到达过程、资源随时间的变化有关；指标层把两者组装成最终的指标。
+Step Layer 描述**一个 Engine 的一步**，只与 Model、硬件以及这一步的 batch 有关；System Layer 描述**一段时间内的所有请求**，与 Workload 的到达过程、资源随时间的变化有关；Metrics Layer 把两者组装成最终的指标。
 
 **记号：**
 
@@ -206,7 +206,7 @@ flowchart TB
 "来源"一列决定了改动一个量要付出什么代价：
 
 - 调度、放置与实现决定的量（$b$、$n_p$、$t$、路由、$\eta_c$、$\eta_m$、$\eta_{cap}$、$T_{ovh}$）只改变"何时、何地、多快"，不改变输出（浮点运算顺序带来的微小非确定性除外）；
-- 缓存与推测解码改变的是工作量（$L_{hit}$、$\tau$），但同样不改变输出分布；
+- 缓存与 Speculative Decoding 改变的是工作量（$L_{hit}$、$\tau$），但同样不改变输出分布；
 - Model 的量（$W$、$s_{kv}$）在部署时只能有损地近似（量化、压缩），会改变 Quality；
 - Resources 的量（$C$、$M$、$N$）要花钱；
 - Workload 的量（$\lambda$、$L_{in}$）系统无法决定，只能整形（拒绝、限流、取消），代价落在用户身上。
@@ -217,10 +217,10 @@ flowchart TB
 
 下面依次给出这六个关系。它们都是近似的，但足以指导决策。
 
-**单步时间：Roofline + 通信 + 开销**
+**Step Time：Roofline + Communication + Overhead**
 
 $$
-T_{step} \approx \max\Big(\underbrace{\frac{2P_{act}(b+n_p) + F_{attn}}{\eta_c\, C}}_{\text{compute 项}},\ \underbrace{\frac{W + s_{kv}\sum_i c_i}{\eta_m\, B_{mem}}}_{\text{memory 项}}\Big) + \underbrace{T_{comm}}_{\text{通信项}} + \underbrace{T_{ovh}}_{\text{开销项}}
+T_{step} \approx \max\Big(\underbrace{\frac{2P_{act}(b+n_p) + F_{attn}}{\eta_c\, C}}_{\text{compute}},\ \underbrace{\frac{W + s_{kv}\sum_i c_i}{\eta_m\, B_{mem}}}_{\text{memory}}\Big) + \underbrace{T_{comm}}_{\text{communication}} + \underbrace{T_{ovh}}_{\text{overhead}}
 $$
 
 其中 $F_{attn}$ 为 attention 的计算量；$T_{comm}$ 取决于并行方式与互联带宽 $B_{net}$。这里的 $\max$ 是粗略近似，更准确的做法是逐算子取 $\max$ 再求和。但它已经能解释最核心的现象：
@@ -231,7 +231,7 @@ $$
 
 **Prefill 和 Decode 的瓶颈资源恰好相反**——这是本文后面大量技术（Chunked Prefill、P/D Disaggregation、Speculative Decoding……）的共同根源。
 
-**显存容量：并发的上限**
+**Memory Capacity：concurrency 的上限**
 
 $$
 \frac{W}{t} + \frac{s_{kv}}{t}\sum_{i\in\text{running}} c_i + M_{act} \le \eta_{cap}\cdot M
@@ -245,7 +245,7 @@ $$
 
 **容量限制 batch，batch 限制吞吐**。在 memory-bound 的 decode 中，吞吐近似与 $b$ 成正比，所以 $s_{kv}$、$W$、$\eta_{cap}$ 的任何改善都会直接转化为吞吐。
 
-**排队：利用率与尾延迟**
+**Queueing：利用率与尾延迟**
 
 LLM serving 不是严格的单服务台排队系统，但 Kingman 近似给出的定性结论依然成立：
 
@@ -253,12 +253,12 @@ $$
 \mathbb{E}[T_{queue}] \approx \frac{\rho}{1-\rho}\cdot\frac{c_a^2+c_s^2}{2}\cdot\mathbb{E}[S],\qquad \rho = \frac{\lambda}{\mu_{eff}},\qquad \mu_{replica} \approx \frac{b\cdot\tau}{\bar{L}_{out}\cdot T_{step}}
 $$
 
-- $\rho$：利用率，即到达率与有效服务能力之比。$\rho\to1$ 时等待时间发散。
+- $\rho$：利用率，即到达率与有效 service rate $\mu_{eff}$ 之比。$\rho\to1$ 时等待时间发散。
 - $\mathbb{E}[S]$：一条请求的平均服务时间。
-- $\mu_{replica}$：单副本每秒能完成的请求数（忽略 prefill 的近似）。它把单步层与系统层连接起来：显存不足 → $b$ 变小 → $\mu$ 变小 → $\rho$ 变大 → 排队变长。
+- $\mu_{replica}$：单副本每秒能完成的请求数（忽略 prefill 的近似）。它把 Step Layer 与 System Layer 连接起来：显存不足 → $b$ 变小 → $\mu$ 变小 → $\rho$ 变大 → 排队变长。
 - 结论：**高利用率与低尾延迟天然矛盾**；突发（$c_a$）和长尾长度（$c_s$）都会放大排队。
 
-**供给：可用的服务能力**
+**Supply：可用的 service rate**
 
 $$
 \mu_{eff}(t) = N_{ready}(t)\cdot\mu_{replica},\qquad N_{ready}(t) \approx N_{target}(t - T_{scale}) - N_{failed}(t)
@@ -266,22 +266,22 @@ $$
 
 就绪副本数总是滞后于目标副本数 $T_{scale}$（申请机器、加载权重、编译、预热），并且会被故障随时扣减。
 
-**请求时延：组装 TTFT / TPOT / E2E**
+**Request Latency：组装 TTFT / TPOT / E2E**
 
 $$
 \text{TTFT} = T_{fe} + T_{queue} + T_{prefill}\big(L_{in} - L_{hit}\big) + T_{xfer}
 $$
 
 $$
-\text{TPOT} \approx \frac{\mathbb{E}\big[T_{step}\ \big|\ \text{同批其他工作}\big]}{\tau},\qquad \text{E2E} = \text{TTFT} + (L_{out}-1)\cdot\text{TPOT}
+\text{TPOT} \approx \frac{\mathbb{E}\big[T_{step}\ \big|\ \text{co-batched work}\big]}{\tau},\qquad \text{E2E} = \text{TTFT} + (L_{out}-1)\cdot\text{TPOT}
 $$
 
 - $T_{fe}$：Frontend 的 CPU 与网络开销，包括校验、tokenize、detokenize 等。
-- $T_{prefill}$：prefill 所需的步时，主要由单步时间中的 compute 项决定。
+- $T_{prefill}$：prefill 所需的步时，主要由 Step Time 中的 compute 项决定。
 - $T_{xfer}$：P/D 分离等场景下的 KV 传输时间（未分离时为 0）。
 - 注意 TPOT 是**条件期望**：一个请求的出字速度取决于它和谁在同一个 batch 里。
 
-**吞吐与成本：组装 Throughput / Cost**
+**Throughput & Cost：组装 Throughput / Cost**
 
 $$
 \text{Throughput} \approx \sum_{j=1}^{N_{ready}(t)} \frac{b_j\cdot\tau}{T_{step,j}},\qquad \text{Cost per token} = \frac{\text{price}\cdot\int N(t)\,dt}{\text{tokens served}}
@@ -298,10 +298,10 @@ $$
 | B1   | Queueing 排队              | $T_{queue}$                      | TTFT 随负载非线性上升；prefill 本身耗时不变                           | $\lambda$、$c_a$、$c_s$、服务顺序、$\mu_{replica}$、$N_{ready}$  |
 | B2   | Compute-bound 算力         | compute 项 / $T_{prefill}$       | TTFT 与 $L_{in}$ 成正比，低负载下也高；MFU 高                         | $P_{act}$、计算精度、$\eta_c$、$C$、prefill 的切分               |
 | B3   | Bandwidth-bound 访存       | memory 项                        | TPOT 几乎不随 batch 变化；MBU 高                                      | $W$、$s_{kv}\sum c_i$、$\eta_m$、$B_{mem}$、$t$                  |
-| B4   | Capacity-bound 容量        | 显存容量约束                     | KV 使用率接近 100%、preemption 频繁、吞吐进入平台期；或模型根本放不下 | $W$、$s_{kv}$、$\eta_{cap}$、$\bar{c}$、$M$、$t$、接收与抢占策略 |
+| B4   | Capacity-bound 容量        | Memory Capacity 约束             | KV 使用率接近 100%、preemption 频繁、吞吐进入平台期；或模型根本放不下 | $W$、$s_{kv}$、$\eta_{cap}$、$\bar{c}$、$M$、$t$、接收与抢占策略 |
 | B5   | Communication-bound 通信   | $T_{comm}$ / $T_{xfer}$          | 加大并行度后时延不降反升；profiler 中 collective 占比高               | 并行方式、$B_{net}$、通信的实现与重叠                            |
 | B6   | Overhead-bound 开销        | $T_{ovh}$ / $T_{fe}$             | GPU 利用率低但 CPU 满载；timeline 上 kernel 之间有空隙                | CPU 侧的实现（调度、launch、tokenize、IPC）                      |
-| B7   | Interference 干扰          | TPOT 的条件期望                  | TPOT / ITL 出现与新请求到达同步的尖刺；某租户拖慢其他租户             | 同一步中的工作组成（$n_p$ 的上限、阶段是否分离）                 |
+| B7   | Interference 干扰          | TPOT 的条件期望                  | TPOT / ITL 出现与新请求到达同步的尖刺；某租户拖慢其他租户             | co-batched work（$n_p$ 的上限、阶段是否分离）                    |
 | B8   | Serial dependency 串行依赖 | 步数 $L_{out}/\tau$              | 低负载、资源空闲时 TPOT 依然无法降低                                  | $\tau$                                                           |
 | B9   | Redundancy 冗余            | 被重复执行的工作                 | 大量请求共享前缀但命中率低；被取消或被抢占的请求仍在消耗算力          | $L_{hit}$（缓存、路由、调度）、无效请求                          |
 | B10  | Imbalance 失衡             | 各副本 / 各 GPU 的 $\rho_j$ 不均 | 总资源够，但部分副本队列很长、部分空闲；expert 热点；P/D 比例失调     | 路由与放置                                                       |
@@ -314,33 +314,33 @@ $$
 config: { flowchart: { padding: 6, nodeSpacing: 22, rankSpacing: 40 } }
 ---
 flowchart LR
-    M["显存容量 M, η_cap"] --> BM[b_max]
+    M["Memory M, η_cap"] --> BM[b_max]
     SKV["s_kv · c̄"] --> BM
-    W["权重 W"] --> BM
-    BM --> THR[单副本吞吐]
-    THR --> RHO["利用率 ρ"]
+    W["Weights W"] --> BM
+    BM --> THR[Per-replica Throughput]
+    THR --> RHO["Utilization ρ"]
     LAM["λ, c_a"] --> RHO
     NR["N_ready(t)"] --> RHO
-    RT["路由"] --> RHO
+    RT["Routing"] --> RHO
     RHO --> Q[T_queue]
     Q --> TTFT
-    HIT["前缀命中 L_hit"] --> PF[Prefill 工作量]
+    HIT["Prefix Hits L_hit"] --> PF[Prefill Work]
     RT --> HIT
     PF --> TTFT
-    PF -->|同批混合| TS[T_step]
+    PF -->|Co-batched| TS[T_step]
     W --> TS
     SKV --> TS
     TS --> TPOT
     TS --> THR
-    TAU["τ (推测解码)"] --> TPOT
+    TAU["τ (Speculative Decoding)"] --> TPOT
 ```
 
 几个典型的传导：
 
-- **容量 → 吞吐 → 排队 → TTFT**：TTFT 超标的根因可能是 KV 容量（B4），而不是 prefill 太慢（B2）。只盯着 prefill 优化会找错方向。
-- **干扰 ↔ 排队**：为了保护 TPOT 而限制每步的 prefill 量（调度），会让等待队列变长，TTFT 随之上升。
-- **局部性 ↔ 失衡**：为了提高命中率把同前缀请求集中路由，会制造热点副本，使该副本 $\rho_j\to1$。
-- **供给 → 排队**：$N_{ready}(t)$ 跟不上 $\lambda(t)$ 时，$\rho$ 暴涨，排队模型中的 $1/(1-\rho)$ 让所有请求一起违约。
+- **Memory Capacity → Per-replica Throughput → Queueing → TTFT**：TTFT 超标的根因可能是 KV 容量（B4），而不是 prefill 太慢（B2）。只盯着 prefill 优化会找错方向。
+- **Interference ↔ Queueing**：为了保护 TPOT 而限制每步的 prefill 量（调度），会让等待队列变长，TTFT 随之上升。
+- **Locality ↔ Imbalance**：为了提高命中率把同前缀请求集中路由，会制造热点副本，使该副本 $\rho_j\to1$。
+- **Supply → Queueing**：$N_{ready}(t)$ 跟不上 $\lambda(t)$ 时，$\rho$ 暴涨，Queueing 模型中的 $1/(1-\rho)$ 让所有请求一起违约。
 
 所以诊断一个问题时，症状所在的项不一定就是根因所在的项，需要沿着这张图往上游追。
 
@@ -348,21 +348,21 @@ flowchart LR
 
 如果说瓶颈分类回答了"问题在哪"，那么下面这组算子回答"能做什么"。几乎所有推理优化技术，都可以写成**某个算子作用在某一项上**，也就是对六个关系中的某个公式做了某种变换：
 
-| 算子              | 含义                                     | 对公式做了什么                                                          | 代表技术                                                             | 代价模式                     |
-| ----------------- | ---------------------------------------- | ----------------------------------------------------------------------- | -------------------------------------------------------------------- | ---------------------------- |
-| Eliminate 消除    | 不做不必要的工作                         | 去掉重复或无效的工作：增大 $L_{hit}$、移除无效请求、消除冗余访存与开销  | Prefix Caching、Request Cancellation、Kernel Fusion、PagedAttention  | 识别成本；缓存占用容量       |
-| Approximate 近似  | 用更少的工作得到近似的结果               | 减小系数：$W$、$s_{kv}$、$F_{attn}$、$L_{in}$                           | 量化、KV 压缩 / 稀疏化、Prompt Compression                           | Quality                      |
-| Amortize 摊销     | 让固定成本被更多工作分摊                 | 固定成本除以更多的工作：$W/b$、每步一次的 $T_{ovh}$                     | Batching（权重读一次服务 b 个请求）、CUDA Graphs、Batch Tokenization | 单步变长、凑批等待           |
-| Overlap 重叠      | 让不同资源同时忙起来                     | 把"+"变成"max"：$T_{GPU}+T_{CPU}$、计算 + 通信、载入 + 计算             | Async Scheduling、Compute–Communication Overlap、KV Prefetching      | 实现复杂度、额外缓冲区       |
-| Partition 切分    | 把一份工作切到多个资源 / 多个时间片      | 除以资源数（$W/t$），或给每步的工作设上限（$n_p \le$ budget）           | TP / PP / EP / CP、Chunked Prefill                                   | 通信、同步、重复读取         |
-| Specialize 专用化 | 为不同类型的工作提供专门的资源或实现     | 把瓶颈不同的工作移出同一个 $\max$，消除 TPOT 条件期望中的干扰           | P/D Disaggregation、Shape Specialization、异构 GPU 放置              | 碎片化、比例失调、灵活性下降 |
-| Reorder 重排      | 改变执行顺序与优先级                     | 不改变总工作量，只改变 $T_{queue}$ 在请求之间的分配（SJF 还能降低均值） | Priority / SLO-aware Scheduling、Fair Scheduling、Preemption         | 饥饿、预测误差               |
-| Relocate 就近     | 把工作移到数据旁，或把数据移到工作旁     | 均衡各副本的 $\rho_j$，或增大 $L_{hit}$、减小 $T_{xfer}$                | Cache-aware Routing、KV Transfer、Live Migration                     | 失衡、传输开销               |
-| Tier 分层         | 用更便宜、更慢的存储层级扩充容量         | 扩大**非活跃**状态可用的容量，代价是载入时间                            | KV / Weight Offloading、Tiered Caching                               | 带宽与延迟                   |
-| Speculate 推测    | 预先做可能浪费的工作，打破依赖或隐藏延迟 | 增大 $\tau$，或提前开始等待 $T_{scale}$、载入时间                       | Speculative Decoding、Prefetching、Predictive Autoscaling            | 浪费的工作、预测错误         |
-| Provision 供给    | 改变资源的数量与类型                     | 增大 $C$、$B_{mem}$、$M$、$B_{net}$、$N$                                | Scale-out、换用更大显存的 GPU、Warm Pools                            | 金钱                         |
-| Recover 恢复      | 检测失效、隔离故障、恢复状态             | 减小 $N_{failed}$ 及其持续时间，减少丢失的工作                          | Readiness Probes、Leases、Stateful Recovery                          | 冗余成本、检测延迟           |
-| Shape 整形        | 改变需求进入系统的方式                   | 改变 $\lambda$、$c_a$，让 $\rho<1$                                      | Admission Control、Backpressure、Rate Limiting                       | 用户体验                     |
+| 算子              | 含义                                     | 对公式做了什么                                                                 | 代表技术                                                             | 代价模式                     |
+| ----------------- | ---------------------------------------- | ------------------------------------------------------------------------------ | -------------------------------------------------------------------- | ---------------------------- |
+| Eliminate 消除    | 不做不必要的工作                         | 去掉重复或无效的工作：增大 $L_{hit}$、移除无效请求、消除冗余访存与开销         | Prefix Caching、Request Cancellation、Kernel Fusion、PagedAttention  | 识别成本；缓存占用容量       |
+| Approximate 近似  | 用更少的工作得到近似的结果               | 减小系数：$W$、$s_{kv}$、$F_{attn}$、$L_{in}$                                  | 量化、KV 压缩 / 稀疏化、Prompt Compression                           | Quality                      |
+| Amortize 摊销     | 让固定成本被更多工作分摊                 | 固定成本除以更多的工作：$W/b$、每步一次的 $T_{ovh}$                            | Batching（权重读一次服务 b 个请求）、CUDA Graphs、Batch Tokenization | 单步变长、凑批等待           |
+| Overlap 重叠      | 让不同资源同时忙起来                     | 把"+"变成"max"：$T_{GPU}+T_{CPU}$、计算 + 通信、载入 + 计算                    | Async Scheduling、Compute–Communication Overlap、KV Prefetching      | 实现复杂度、额外缓冲区       |
+| Partition 切分    | 把一份工作切到多个资源 / 多个时间片      | 除以资源数（$W/t$），或给每步的工作设上限（$n_p \le$ budget）                  | TP / PP / EP / CP、Chunked Prefill                                   | 通信、同步、重复读取         |
+| Specialize 专用化 | 为不同类型的工作提供专门的资源或实现     | 把瓶颈不同的工作移出同一个 $\max$，消除 TPOT 条件期望中 co-batched work 的干扰 | P/D Disaggregation、Shape Specialization、异构 GPU 放置              | 碎片化、比例失调、灵活性下降 |
+| Reorder 重排      | 改变执行顺序与优先级                     | 不改变总工作量，只改变 $T_{queue}$ 在请求之间的分配（SJF 还能降低均值）        | Priority / SLO-aware Scheduling、Fair Scheduling、Preemption         | 饥饿、预测误差               |
+| Relocate 就近     | 把工作移到数据旁，或把数据移到工作旁     | 均衡各副本的 $\rho_j$，或增大 $L_{hit}$、减小 $T_{xfer}$                       | Cache-aware Routing、KV Transfer、Live Migration                     | 失衡、传输开销               |
+| Tier 分层         | 用更便宜、更慢的存储层级扩充容量         | 扩大**非活跃**状态可用的容量，代价是载入时间                                   | KV / Weight Offloading、Tiered Caching                               | 带宽与延迟                   |
+| Speculate 推测    | 预先做可能浪费的工作，打破依赖或隐藏延迟 | 增大 $\tau$，或提前开始等待 $T_{scale}$、载入时间                              | Speculative Decoding、Prefetching、Predictive Autoscaling            | 浪费的工作、预测错误         |
+| Provision 供给    | 改变资源的数量与类型                     | 增大 $C$、$B_{mem}$、$M$、$B_{net}$、$N$                                       | Scale-out、换用更大显存的 GPU、Warm Pools                            | 金钱                         |
+| Recover 恢复      | 检测失效、隔离故障、恢复状态             | 减小 $N_{failed}$ 及其持续时间，减少丢失的工作                                 | Readiness Probes、Leases、Stateful Recovery                          | 冗余成本、检测延迟           |
+| Shape 整形        | 改变需求进入系统的方式                   | 改变 $\lambda$、$c_a$，让 $\rho<1$                                             | Admission Control、Backpressure、Rate Limiting                       | 用户体验                     |
 
 这样，技术空间就变成了一张 **算子 × 项** 的有限网格。即使遇到一个从未听说过的技术，我们也可以问：它是哪个算子？改变了哪个公式中的哪一项？然后立刻知道它大概能改善哪些指标、代价会落在哪里。
 
@@ -381,18 +381,18 @@ flowchart LR
 
 由于不同的项共享同一些量（$b$、$W$、$s_{kv}$、$\rho$……），每个算子都有副作用。下面这些矛盾会反复出现，它们是 trade-off 分析的"不变量"：
 
-| 编号 | 矛盾                          | 说明                                                                                                  |
-| ---- | ----------------------------- | ----------------------------------------------------------------------------------------------------- |
-| T1   | Batch：吞吐 vs 单步时延       | 增大 $b$ 摊销了权重读取，但 KV 读取与计算随 $b$ 线性增长，越过拐点后 TPOT 上升，同时占用更多显存。    |
-| T2   | TTFT vs TPOT                  | Prefill 优先降低 TTFT，但会打断 decode；decode 优先保护 TPOT，但让新请求等待。                        |
-| T3   | Store vs Recompute            | 缓存 / 卸载节省计算但占用容量与带宽；重算节省容量但消耗算力。                                         |
-| T4   | Locality vs Balance           | 集中路由提高命中率，但制造热点。                                                                      |
-| T5   | Exactness vs Efficiency       | 近似变换降低工作量，但损失 Quality，需要单独的质量评估。                                              |
-| T6   | Utilization vs Headroom       | 高 $\rho$ 降低成本，但排队模型中的 $1/(1-\rho)$ 让尾延迟爆炸。为了 SLO 必须留余量，而余量就是成本。   |
-| T7   | Specialization vs Flexibility | 专用资源池 / 专用 kernel / 静态图提高效率，但带来资源碎片、需要随负载调整比例、shape padding。        |
-| T8   | Speculation 的浪费            | 用额外计算换取更少的串行步数或更低的等待；负载高时，被浪费的计算不再"免费"。                          |
-| T9   | Sharing vs Isolation          | 共享资源提高利用率（统计复用），但带来干扰与公平性问题。                                              |
-| T10  | Granularity 粒度              | 切分越细，单个资源的负载越小，但通信、同步与调度开销越大（TP 度、chunk 大小、block 大小、副本粒度）。 |
+| 编号 | 矛盾                          | 说明                                                                                                     |
+| ---- | ----------------------------- | -------------------------------------------------------------------------------------------------------- |
+| T1   | Batch：吞吐 vs 单步时延       | 增大 $b$ 摊销了权重读取，但 KV 读取与计算随 $b$ 线性增长，越过拐点后 TPOT 上升，同时占用更多显存。       |
+| T2   | TTFT vs TPOT                  | Prefill 优先降低 TTFT，但会打断 decode；decode 优先保护 TPOT，但让新请求等待。                           |
+| T3   | Store vs Recompute            | 缓存 / 卸载节省计算但占用容量与带宽；重算节省容量但消耗算力。                                            |
+| T4   | Locality vs Balance           | 集中路由提高命中率，但制造热点。                                                                         |
+| T5   | Exactness vs Efficiency       | 近似变换降低工作量，但损失 Quality，需要单独的质量评估。                                                 |
+| T6   | Utilization vs Headroom       | 高 $\rho$ 降低成本，但Queueing 模型中的 $1/(1-\rho)$ 让尾延迟爆炸。为了 SLO 必须留余量，而余量就是成本。 |
+| T7   | Specialization vs Flexibility | 专用资源池 / 专用 kernel / 静态图提高效率，但带来资源碎片、需要随负载调整比例、shape padding。           |
+| T8   | Speculation 的浪费            | 用额外计算换取更少的串行步数或更低的等待；负载高时，被浪费的计算不再"免费"。                             |
+| T9   | Sharing vs Isolation          | 共享资源提高利用率（统计复用），但带来干扰与公平性问题。                                                 |
+| T10  | Granularity 粒度              | 切分越细，单个资源的负载越小，但通信、同步与调度开销越大（TP 度、chunk 大小、block 大小、副本粒度）。    |
 
 把这些矛盾放在一起看，可以抽出一条贯穿全文的原则：
 
@@ -444,7 +444,7 @@ flowchart TB
 ```
 
 1. **Problem**：哪个指标、哪个分位数、在什么负载下出了问题？属于违约、浪费还是不可行？
-2. **Classification**：用请求时延的组装关系分解时延（queue / prefill / decode / transfer），用 profiler 分解 $T_{step}$（GEMM / attention / communication / 空隙），对照 roofline 判断 compute-bound、memory-bound 还是 overhead-bound，最后归入 B1–B11。
+2. **Classification**：用 Request Latency 关系分解时延（queue / prefill / decode / transfer），用 profiler 分解 $T_{step}$（GEMM / attention / communication / 空隙），对照 roofline 判断 compute-bound、memory-bound 还是 overhead-bound，最后归入 B1–B11。
 3. **Root quantities**：沿 1.3 的因果图，找出决定该项的量（即瓶颈表中"可调的量"一列）。注意症状所在的项与根因所在的项可能不同。
 4. **Candidate Techniques**：对这些量应用算子。优先选择"消耗 slack 资源"的算子，并参考 1.4 的代价阶梯。
 5. **Trade-offs**：列出副作用会落在哪些项上，并对照 T1–T10。
@@ -476,20 +476,20 @@ flowchart TB
 
 > Problem → Classification → Candidate Techniques → Trade-offs → Evaluation → Decision
 
-| Case | 问题                                        | 主要瓶颈    | 主要涉及的关系                   | 对应原表 |
-| ---- | ------------------------------------------- | ----------- | -------------------------------- | -------- |
-| 3.1  | Improving Request-level Latency             | B6、B1、B9  | 请求时延（$T_{fe}$）、排队       | 5.1      |
-| 3.2  | Managing Prefill–Decode Interference        | B7          | 单步时间、请求时延（同批干扰）   | 5.2      |
-| 3.3  | Overcoming GPU Memory Constraints           | B4、B3      | 显存容量、单步时间               | 5.3      |
-| 3.4  | Reusing Computation Across Requests         | B9、B10     | 请求时延（$L_{hit}$）、排队      | 5.4      |
-| 3.5  | Eliminating Runtime Overhead                | B6          | 单步时间（开销项）               | 5.5      |
-| 3.6  | Reducing Model Footprint and Memory Traffic | B4、B3      | 显存容量、单步时间               | 5.6      |
-| 3.7  | Accelerating Autoregressive Decoding        | B8、B3      | 请求时延（$\tau$）、单步时间     | 5.7      |
-| 3.8  | Scaling Model Execution Across GPUs         | B4、B5、B10 | 显存容量、单步时间（通信项）     | 5.8      |
-| 3.9  | Disaggregating Prefill and Decode           | B7、B5      | 请求时延（同批干扰、$T_{xfer}$） | 5.9      |
-| 3.10 | Allocating GPUs Across Models and Requests  | B10、B7     | 排队、吞吐与成本                 | 5.10     |
-| 3.11 | Handling Dynamic Workloads                  | B11、B1     | 供给、排队                       | 5.11     |
-| 3.12 | Maintaining Service Reliability             | B11         | 供给                             | 5.12     |
+| Case | 问题                                        | 主要瓶颈    | 主要涉及的关系                                 | 对应原表 |
+| ---- | ------------------------------------------- | ----------- | ---------------------------------------------- | -------- |
+| 3.1  | Improving Request-level Latency             | B6、B1、B9  | Request Latency（$T_{fe}$）、Queueing          | 5.1      |
+| 3.2  | Managing Prefill–Decode Interference        | B7          | Step Time、Request Latency（co-batched work）  | 5.2      |
+| 3.3  | Overcoming GPU Memory Constraints           | B4、B3      | Memory Capacity、Step Time                     | 5.3      |
+| 3.4  | Reusing Computation Across Requests         | B9、B10     | Request Latency（$L_{hit}$）、Queueing         | 5.4      |
+| 3.5  | Eliminating Runtime Overhead                | B6          | Step Time（overhead 项）                       | 5.5      |
+| 3.6  | Reducing Model Footprint and Memory Traffic | B4、B3      | Memory Capacity、Step Time                     | 5.6      |
+| 3.7  | Accelerating Autoregressive Decoding        | B8、B3      | Request Latency（$\tau$）、Step Time           | 5.7      |
+| 3.8  | Scaling Model Execution Across GPUs         | B4、B5、B10 | Memory Capacity、Step Time（communication 项） | 5.8      |
+| 3.9  | Disaggregating Prefill and Decode           | B7、B5      | Request Latency（co-batched work、$T_{xfer}$） | 5.9      |
+| 3.10 | Allocating GPUs Across Models and Requests  | B10、B7     | Queueing、Throughput & Cost                    | 5.10     |
+| 3.11 | Handling Dynamic Workloads                  | B11、B1     | Supply、Queueing                               | 5.11     |
+| 3.12 | Maintaining Service Reliability             | B11         | Supply                                         | 5.12     |
 
 除特别说明外，以下估算都基于 H100 SXM（BF16 稠密算力约 989 TFLOPS，显存带宽约 3.35 TB/s，80 GB），prefill 的算力利用率按 $\eta_c=0.5$ 估计。**这些数字只用于说明量级与方向，实际部署必须实测。**
 
@@ -503,7 +503,7 @@ flowchart TB
 
 **2. Classification**
 
-用请求时延的组装关系对 TTFT 做 tracing 分解：
+用 Request Latency 关系对 TTFT 做 tracing 分解：
 
 | 项            | 低负载  | 高峰    |
 | ------------- | ------- | ------- |
@@ -561,14 +561,14 @@ TPOT 尾部违约；中位数完全正常。
 
 **2. Classification**
 
-按单步时间模型估计两种 step 的时间：
+按 Step Time 模型估计两种 step 的时间：
 
 - **纯 decode step**：每张卡读 $W/4 = 35\ \text{GB}$ 的权重，约 10.4 ms，加上 KV 读取与开销，约 14 ms。与观测一致。
 - **包含一个完整 8K prefill 的 step**：$2\times70\text{B}\times8192 \approx 1.15\times10^{15}$ FLOPs，4 张卡、$\eta_c=0.5$，约 580 ms。
 
-continuous batching 把新到达的文档请求的整段 prefill 塞进了某一步，于是这一步中所有 decode 请求都等了约 580 ms。这正是请求时延中 TPOT 的条件期望：一个请求的出字速度取决于它和谁在同一个 batch 里。→ **B7**
+continuous batching 把新到达的文档请求的整段 prefill 塞进了某一步，于是这一步中所有 decode 请求都等了约 580 ms。这正是 Request Latency 中 TPOT 的条件期望：一个请求的出字速度取决于它和谁在同一个 batch 里。→ **B7**
 
-反过来，如果改成"有 decode 在跑时就不做 prefill"，新请求会一直等待，TTFT 爆炸，这就是 T2。可调的量：同一步中的工作组成，即每步 prefill 的 token 数 $n_p$。
+反过来，如果改成"有 decode 在跑时就不做 prefill"，新请求会一直等待，TTFT 爆炸，这就是 T2。可调的量：co-batched work，即每步 prefill 的 token 数 $n_p$。
 
 **3. Candidate Techniques**
 
@@ -580,7 +580,7 @@ continuous batching 把新到达的文档请求的整段 prefill 塞进了某一
 | Adaptive Token Budgeting                       | Partition · $n_p$（动态）    | TPOT 有余量时多做 prefill，接近上限时少做           |
 | SLO-aware Scheduling                           | Reorder · $T_{queue}$ 的分配 | 文档请求的 TTFT slack 将耗尽时提高其 chunk 的优先级 |
 | Sequence Packing、mixed-batch attention kernel | Eliminate · compute 项       | 混合 batch 的前提与效率                             |
-| P/D Disaggregation                             | Specialize · 同批干扰        | 若调度层面找不到可行点，见 3.9                      |
+| P/D Disaggregation                             | Specialize · co-batched work | 若调度层面找不到可行点，见 3.9                      |
 
 选择 token budget：要求 $T_{step} \le 45\ \text{ms}$（给 50 ms 的 SLO 留余量），可得 budget 约 600 token，取 512。此时混合 step 约 40 ms。
 
@@ -612,9 +612,9 @@ continuous batching 把新到达的文档请求的整段 prefill 塞进了某一
 
 **2. Classification**
 
-按显存容量约束计算：4×80 = 320 GB，权重 140 GB，预留约 20 GB 给激活、CUDA Graph 等，KV 可用约 160 GB，即 $160\ \text{GB}/320\ \text{KiB}\approx49$ 万 token。上下文 16K 时，$b_{max}\approx30$。→ **B4**
+按Memory Capacity 约束计算：4×80 = 320 GB，权重 140 GB，预留约 20 GB 给激活、CUDA Graph 等，KV 可用约 160 GB，即 $160\ \text{GB}/320\ \text{KiB}\approx49$ 万 token。上下文 16K 时，$b_{max}\approx30$。→ **B4**
 
-但这里还有一个更重要的现象。按单步时间模型，每张卡每步要读 35 GB 权重，外加每个请求约 1.34 GB 的 KV（$16\text{K}\times320\ \text{KiB}/4$）：
+但这里还有一个更重要的现象。按 Step Time 模型，每张卡每步要读 35 GB 权重，外加每个请求约 1.34 GB 的 KV（$16\text{K}\times320\ \text{KiB}/4$）：
 
 | 配置                              | $b$ | 每卡每步读取 | $T_{step}$ | 吞吐（tok/s） |
 | --------------------------------- | --- | ------------ | ---------- | ------------- |
@@ -732,7 +732,7 @@ continuous batching 把新到达的文档请求的整段 prefill 塞进了某一
 
 **2. Classification**
 
-按单步时间模型，这个模型的权重只有约 2.5 GB，读一遍只需不到 1 ms；加上 KV 与实际 kernel 效率，GPU 每步的实际执行约 2.5 ms。剩下约 3.5 ms 都是 $T_{ovh}$：
+按 Step Time 模型，这个模型的权重只有约 2.5 GB，读一遍只需不到 1 ms；加上 KV 与实际 kernel 效率，GPU 每步的实际执行约 2.5 ms。剩下约 3.5 ms 都是 $T_{ovh}$：
 
 | 开销                                | 估计    |
 | ----------------------------------- | ------- |
@@ -786,8 +786,8 @@ BF16 权重约 140 GB：在 2×H100 上，每张卡只剩约 5 GB 给 KV，总�
 
 **2. Classification**
 
-- 在显存容量约束中，权重 $W$ 挤占了几乎所有的 KV 空间。→ **B4**
-- 在单步时间模型中，TP2 时每张卡每步要读 70 GB 权重，TPOT 下限约 21 ms。→ **B3**
+- 在Memory Capacity 约束中，权重 $W$ 挤占了几乎所有的 KV 空间。→ **B4**
+- 在 Step Time 模型中，TP2 时每张卡每步要读 70 GB 权重，TPOT 下限约 21 ms。→ **B3**
 
 可调的量：$W$（每参数的字节数）、权重放在哪里、显存总量。
 
@@ -818,7 +818,7 @@ BF16 权重约 140 GB：在 2×H100 上，每张卡只剩约 5 GB 给 KV，总�
 
 **6. Decision**
 
-选择精度的规则来自单步时间模型：**memory-bound 的瓶颈要减少字节，compute-bound 的瓶颈要低精度计算**。
+选择精度的规则来自 Step Time 模型：**memory-bound 的瓶颈要减少字节，compute-bound 的瓶颈要低精度计算**。
 
 - 在线、时延敏感：2×H100 + FP8 W8A8 + FP8 KV。
 - 极度压缩成本、batch 较小、可接受一定的质量损失：1×H100 + INT4 weight-only，上线前严格评估。
@@ -835,7 +835,7 @@ BF16 权重约 140 GB：在 2×H100 上，每张卡只剩约 5 GB 给 KV，总�
 
 **2. Classification**
 
-按单步时间模型，每张卡每步读 35 GB 权重，约 10.4 ms，加上开销约 12–13 ms。这是**与负载无关的下限**：降低负载不会让 TPOT 变快，增大 batch 只会提高吞吐。→ **B8 + B3**
+按 Step Time 模型，每张卡每步读 35 GB 权重，约 10.4 ms，加上开销约 12–13 ms。这是**与负载无关的下限**：降低负载不会让 TPOT 变快，增大 batch 只会提高吞吐。→ **B8 + B3**
 
 可调的量：$\tau$（每产出一个 token 就要读一遍全部权重，即串行步数）。另外两条路：减少每步读取的字节 $W$（量化），或者让更多的带宽服务一个 token（更大的 TP，即增大 $t$）。
 
@@ -904,7 +904,7 @@ T8 是这里的核心：推测只有在算力有余量时才是免费的。考�
 | Compute–Communication Overlap（DBO / TBO）         | Overlap · $T_{comm}$             | 一个 micro-batch 通信时，另一个计算                          |
 | Expert Load Balancing（冗余专家 + 重新放置）       | Relocate · 各 rank 的负载        | 消除专家热点                                                 |
 | Load-aware Routing（跨 DP rank 平衡 token 与 KV）  | Relocate · $\rho_j$              | 避免 attention 侧的失衡                                      |
-| P/D 分别配置                                       | Specialize · 同批干扰            | prefill 与 decode 使用不同规模的 EP（见 3.9）                |
+| P/D 分别配置                                       | Specialize · co-batched work     | prefill 与 decode 使用不同规模的 EP（见 3.9）                |
 | Attention–FFN Disaggregation                       | Specialize · compute / memory 项 | attention 与专家分开放置、分别扩缩容                         |
 | 机柜级 NVLink 域                                   | Provision · $B_{net}$            | wide EP 完全在 NVLink 内完成                                 |
 | FlashMLA 等专用 kernel                             | Eliminate · attention 的访存     | MLA 的 attention 效率                                        |
@@ -915,7 +915,7 @@ T8 是这里的核心：推测只有在算力有余量时才是免费的。考�
 
 **4. Trade-offs**
 
-- T10：EP 越大，每个专家的 batch 越大，但 all-to-all 的参与者越多，同步越难，一张卡故障就会让整个组不可用（供给）。
+- T10：EP 越大，每个专家的 batch 越大，但 all-to-all 的参与者越多，同步越难，一张卡故障就会让整个组不可用（Supply）。
 - 冗余专家占用显存；重新放置要移动权重。
 - DBO / TBO 把 batch 一分为二，每个 micro-batch 的效率下降，并需要更多显存。
 - 部署单元越大，扩缩容的粒度越粗。
@@ -950,7 +950,7 @@ T8 是这里的核心：推测只有在算力有余量时才是免费的。考�
 
 | 技术                                           | 算子 · 作用的项                   | 作用                                 |
 | ---------------------------------------------- | --------------------------------- | ------------------------------------ |
-| P/D Disaggregation                             | Specialize · 同批干扰             | 两阶段在不同的资源池中执行，互不干扰 |
+| P/D Disaggregation                             | Specialize · co-batched work      | 两阶段在不同的资源池中执行，互不干扰 |
 | KV Transfer（GPUDirect RDMA，逐层流水）        | Relocate · $T_{xfer}$             | 交接 KV，传输与 prefill 计算重叠     |
 | Multi-NIC Aggregation、Topology-aware Transfer | Partition / Relocate · $T_{xfer}$ | 降低 $T_{xfer}$                      |
 | KV Cache Quantization（FP8）                   | Approximate · $s_{kv}$            | 传输量减半，decode 端的 batch 翻倍   |
@@ -1051,7 +1051,7 @@ T8 是这里的核心：推测只有在算力有余量时才是免费的。考�
 
 **2. Classification**
 
-按供给模型，$N_{ready}(t)$ 落后于需求 $T_{scale}$。分解一次扩容的时间：
+按 Supply 模型，$N_{ready}(t)$ 落后于需求 $T_{scale}$。分解一次扩容的时间：
 
 | 步骤                                       | 耗时       |
 | ------------------------------------------ | ---------- |
@@ -1061,7 +1061,7 @@ T8 是这里的核心：推测只有在算力有余量时才是免费的。考�
 | 初始化、编译、CUDA Graph 捕获、预热        | ~1 min     |
 | **合计**                                   | **~8 min** |
 
-在这 8 分钟里，$\rho>1$，排队模型中的 $1/(1-\rho)$ 让所有请求一起违约。→ **B11 + B1**，以及 T6（余量即成本）。
+在这 8 分钟里，$\rho>1$，Queueing 模型中的 $1/(1-\rho)$ 让所有请求一起违约。→ **B11 + B1**，以及 T6（余量即成本）。
 
 可调的量：$T_{scale}$、到达的突发度 $c_a$、预留的余量。
 
@@ -1084,7 +1084,7 @@ T8 是这里的核心：推测只有在算力有余量时才是免费的。考�
 Warm Pool 的大小可以这样估计：
 
 $$
-N_{warm} \approx \frac{\text{需求在 } T_{scale} \text{ 内的最大增长}}{\mu_{replica}}
+N_{warm} \approx \frac{\text{max demand growth within } T_{scale}}{\mu_{replica}}
 $$
 
 $T_{scale}$ 越短，需要的 Warm Pool 越小。所以应该**先缩短 $T_{scale}$（纯工程改进），再决定预留多少**。例如流量 2 分钟内从 10 个副本的量涨到 30 个：$T_{scale}=8$ min 时，需要预先准备 20 个副本；$T_{scale}$ 降到 1 min 以内时，大约只需要 10 个。
@@ -1120,7 +1120,7 @@ $T_{scale}$ 越短，需要的 Warm Pool 越小。所以应该**先缩短 $T_{sc
 
 **2. Classification**
 
-- **供给减少**：一个副本失效，$N_{ready}$ 下降。→ **B11**
+- **Supply 减少**：一个副本失效，$N_{ready}$ 下降。→ **B11**
 - **检测缺口**：liveness（进程活着）≠ readiness（可以接单）≠ progress（真的在推进）。心跳线程活着，但调度循环已经卡住，系统用了错误的信号判断可用性。
 - **状态丢失**：在途请求从头重试，已经完成的生成全部重做。→ **B9**
 - **级联**：重试风暴让其他副本 $\rho$ 上升。→ **B1**
@@ -1179,18 +1179,18 @@ Stateful Recovery 有一个很自然的落点：**Frontend**。它本来就记�
 | Workload 的变化               | 影响的项                       | 瓶颈   | 已有技术的价值变化                                              |
 | ----------------------------- | ------------------------------ | ------ | --------------------------------------------------------------- |
 | $L_{out}$ 增大 30 倍          | E2E $\approx L_{out}\cdot$TPOT | B8、B3 | Speculative Decoding、FP8 权重的价值上升                        |
-| KV 在 **decode 期间**大量增长 | 显存容量                       | B4     | 乐观接收的风险上升，抢占发生在生成中途；KV 量化、压缩的价值上升 |
-| 输出长度方差极大              | 排队模型中的 $c_s$             | B1     | 尾延迟恶化；SJF 依赖的长度预测更难                              |
+| KV 在 **decode 期间**大量增长 | Memory Capacity                | B4     | 乐观接收的风险上升，抢占发生在生成中途；KV 量化、压缩的价值上升 |
+| 输出长度方差极大              | Queueing 模型中的 $c_s$        | B1     | 尾延迟恶化；SJF 依赖的长度预测更难                              |
 | 被抢占请求的上下文很长        | T3                             | B4     | recompute 代价很高，应改用 swap / offload                       |
 | prefill 占比相对变小          | P:D 比例                       | B10    | P/D 分离的收益下降，大部分资源都在 decode 端                    |
-| 每个请求运行时间长达数分钟    | 供给                           | B11    | 故障时丢失的工作更多，Stateful Recovery 的价值上升              |
+| 每个请求运行时间长达数分钟    | Supply                         | B11    | 故障时丢失的工作更多，Stateful Recovery 的价值上升              |
 
 于是对策几乎可以直接"推导"出来：
 
-1. **单步时间与 $\tau$**：Speculative Decoding（推理文本中有大量可预测的片段）、FP8 / FP4 权重与 FP8 KV。还可以研究对思维链部分做 KV 压缩（T5，需要评估质量）。
-2. **显存容量与调度**：按预测长度保守地接收请求，预留增长空间；抢占使用 swap 而不是 recompute；必要时用 Live Migration 在副本之间平衡长请求。
+1. **Step Time 与 $\tau$**：Speculative Decoding（推理文本中有大量可预测的片段）、FP8 / FP4 权重与 FP8 KV。还可以研究对思维链部分做 KV 压缩（T5，需要评估质量）。
+2. **Memory Capacity 与调度**：按预测长度保守地接收请求，预留增长空间；抢占使用 swap 而不是 recompute；必要时用 Live Migration 在副本之间平衡长请求。
 3. **放置**：重新评估 P/D 分离。prefill 占比小时，分离的收益可能不足以抵消其复杂度。
-4. **供给**：长请求让 Stateful Recovery 与 Graceful Shutdown（排空可能需要几分钟）变得重要，迁移比等待更可行。
+4. **Supply**：长请求让 Stateful Recovery 与 Graceful Shutdown（排空可能需要几分钟）变得重要，迁移比等待更可行。
 
 这正是本文的目标：**新问题不需要新的清单，只需要沿着 Workload 的变化 → 项 → 瓶颈 → 可调的量 → 算子这条链路重新走一遍。**
 
@@ -1218,17 +1218,17 @@ flowchart LR
 
 为了与前文的 component 架构对应，下面按 component 列出技术、它们主要涉及的关系，以及在本文中的案例。各项技术的详细剖析见 [Technique Landscape](./inference-systems-optimization-technique-landscape.md)。
 
-| Component       | 技术                                                                                                                                                  | 主要涉及的关系                          | Case                 |
-| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------- | -------------------- |
-| Frontend        | Batch Tokenization、Incremental Detokenization、Token Streaming、Admission Control、Backpressure、Request Cancellation、Efficient Structured Decoding | 请求时延（$T_{fe}$）、排队              | 3.1                  |
-| Router          | Load-aware Routing、Cache-aware Routing、Heterogeneity-aware Routing、Adapter-aware Routing                                                           | 排队（$\rho_j$）、请求时延（$L_{hit}$） | 3.4、3.8、3.10       |
-| Scheduler       | Continuous Batching、Chunked Prefill、Adaptive Token Budgeting、Cache-aware Scheduling、Priority / Length / SLO-aware、Fair Scheduling、Preemption    | 请求时延（同批干扰）、排队、显存容量    | 3.2、3.3、3.4、3.10  |
-| KV Manager      | Paged KV Management、Prefix Indexing、Block Sharing、Cache Replacement、KV Offloading、KV Cache Quantization                                          | 显存容量、请求时延（$L_{hit}$）         | 3.3、3.4             |
-| Executor        | Low-overhead Worker Dispatch、IPC Optimization、Asynchronous Execution                                                                                | 单步时间（开销项）                      | 3.5                  |
-| GPU Workers     | Sequence Packing、Graph Compilation、CUDA Graphs、Kernel Fusion、Attention Kernels、Quantization、Weight Offloading、Collective Communication         | 单步时间、显存容量                      | 3.5、3.6、3.7、3.8   |
-| Cluster Manager | Autoscaling、SLO-aware Capacity Planning、Topology / Heterogeneity-aware Placement、Warm Pools、Graceful Shutdown                                     | 供给、吞吐与成本                        | 3.8、3.9、3.11、3.12 |
-| Discovery       | Readiness Probes、Leases、List/Watch                                                                                                                  | 供给                                    | 3.12                 |
-| Shared KV       | KV Transfer、Shared KV Store、Tiered Caching、KV Prefetching、Topology-aware Transfer、Multi-NIC Bandwidth Aggregation                                | 请求时延（$L_{hit}$、$T_{xfer}$）       | 3.4、3.9             |
+| Component       | 技术                                                                                                                                                  | 主要涉及的关系                                                | Case                 |
+| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------- | -------------------- |
+| Frontend        | Batch Tokenization、Incremental Detokenization、Token Streaming、Admission Control、Backpressure、Request Cancellation、Efficient Structured Decoding | Request Latency（$T_{fe}$）、Queueing                         | 3.1                  |
+| Router          | Load-aware Routing、Cache-aware Routing、Heterogeneity-aware Routing、Adapter-aware Routing                                                           | Queueing（$\rho_j$）、Request Latency（$L_{hit}$）            | 3.4、3.8、3.10       |
+| Scheduler       | Continuous Batching、Chunked Prefill、Adaptive Token Budgeting、Cache-aware Scheduling、Priority / Length / SLO-aware、Fair Scheduling、Preemption    | Request Latency（co-batched work）、Queueing、Memory Capacity | 3.2、3.3、3.4、3.10  |
+| KV Manager      | Paged KV Management、Prefix Indexing、Block Sharing、Cache Replacement、KV Offloading、KV Cache Quantization                                          | Memory Capacity、Request Latency（$L_{hit}$）                 | 3.3、3.4             |
+| Executor        | Low-overhead Worker Dispatch、IPC Optimization、Asynchronous Execution                                                                                | Step Time（overhead 项）                                      | 3.5                  |
+| GPU Workers     | Sequence Packing、Graph Compilation、CUDA Graphs、Kernel Fusion、Attention Kernels、Quantization、Weight Offloading、Collective Communication         | Step Time、Memory Capacity                                    | 3.5、3.6、3.7、3.8   |
+| Cluster Manager | Autoscaling、SLO-aware Capacity Planning、Topology / Heterogeneity-aware Placement、Warm Pools、Graceful Shutdown                                     | Supply、Throughput & Cost                                     | 3.8、3.9、3.11、3.12 |
+| Discovery       | Readiness Probes、Leases、List/Watch                                                                                                                  | Supply                                                        | 3.12                 |
+| Shared KV       | KV Transfer、Shared KV Store、Tiered Caching、KV Prefetching、Topology-aware Transfer、Multi-NIC Bandwidth Aggregation                                | Request Latency（$L_{hit}$、$T_{xfer}$）                      | 3.4、3.9             |
 
 原表中"Level 5"的编号 5.1–5.12 与本文 Level 3 的 3.1–3.12 一一对应。
 

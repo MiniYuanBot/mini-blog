@@ -2,7 +2,7 @@
 title: "Inference Systems Optimization Technique Landscape"
 description: "A cheatsheet of optimization techniques for Inference Systems."
 published: 2026-11-22
-draft: true
+# draft: true
 tags: ["llm", "inference-system"]
 lang: zh-CN
 ---
@@ -13,14 +13,14 @@ lang: zh-CN
 
 六个关系与本文的章节对应如下：
 
-| 关系       | 公式（简写）                                                                                                                                      | 章节 |
-| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | ---- |
-| 单步时间   | $T_{step} \approx \max(\text{compute},\ \text{memory}) + T_{comm} + T_{ovh}$                                                                      | 1    |
-| 显存容量   | $b \le b_{max} \approx (\eta_{cap} M t - W - M_{act} t)\,/\,(s_{kv}\cdot\bar{c})$                                                                 | 2    |
-| 请求时延   | $\text{TTFT} = T_{fe} + T_{queue} + T_{prefill}(L_{in}-L_{hit}) + T_{xfer}$；$\text{TPOT} \approx \mathbb{E}[T_{step} \mid \text{同批}]\,/\,\tau$ | 3    |
-| 排队       | $\mathbb{E}[T_{queue}] \approx \frac{\rho}{1-\rho}\cdot\frac{c_a^2+c_s^2}{2}\cdot\mathbb{E}[S]$，$\rho=\lambda/\mu_{eff}$                         | 4    |
-| 吞吐与成本 | $\text{Throughput} \approx \sum_j b_j\tau/T_{step,j}$；$\text{Cost} \propto \int N(t)\,dt$                                                        | 5    |
-| 供给       | $N_{ready}(t) \approx N_{target}(t-T_{scale}) - N_{failed}(t)$                                                                                    | 6    |
+| 关系              | 公式（简写）                                                                                                                                                 | 章节 |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---- |
+| Step Time         | $T_{step} \approx \max(\text{compute},\ \text{memory}) + T_{comm} + T_{ovh}$                                                                                 | 1    |
+| Memory Capacity   | $b \le b_{max} \approx (\eta_{cap} M t - W - M_{act} t)\,/\,(s_{kv}\cdot\bar{c})$                                                                            | 2    |
+| Request Latency   | $\text{TTFT} = T_{fe} + T_{queue} + T_{prefill}(L_{in}-L_{hit}) + T_{xfer}$；$\text{TPOT} \approx \mathbb{E}[T_{step} \mid \text{co-batched work}]\,/\,\tau$ | 3    |
+| Queueing          | $\mathbb{E}[T_{queue}] \approx \frac{\rho}{1-\rho}\cdot\frac{c_a^2+c_s^2}{2}\cdot\mathbb{E}[S]$，$\rho=\lambda/\mu_{eff}$                                    | 4    |
+| Throughput & Cost | $\text{Throughput} \approx \sum_j b_j\tau/T_{step,j}$；$\text{Cost} \propto \int N(t)\,dt$                                                                   | 5    |
+| Supply            | $N_{ready}(t) \approx N_{target}(t-T_{scale}) - N_{failed}(t)$                                                                                               | 6    |
 
 章节按尺度排列：从一个 Engine 的一步，到一条请求，再到整个集群随时间的变化。记号的完整含义见主文 1.1 节，常用的几个是：$W$ 权重字节数，$s_{kv}$ 每 token 的 KV 字节数，$b$ 一步中的并发请求数，$n_p$ 一步中的 prefill token 数，$\tau$ 每步产出的 token 数，$L_{hit}$ 命中缓存的前缀长度，$\rho_j$ 副本 $j$ 的利用率，$T_{scale}$ 扩容所需的时间。
 
@@ -43,13 +43,13 @@ lang: zh-CN
 
 一项技术往往不止作用在一项上，这里按"主要作用的项"归类，次要影响在正文中说明。原文表格中按 component 列出的条目全部保留，标注 *（补充）* 的是额外补充的技术路径。
 
-## 1. 单步时间：让每一步更快
+## 1. Step Time：让每一步更快
 
 $$
-T_{step} \approx \max\Big(\underbrace{\frac{2P_{act}(b+n_p) + F_{attn}}{\eta_c\, C}}_{\text{compute 项}},\ \underbrace{\frac{W + s_{kv}\sum_i c_i}{\eta_m\, B_{mem}}}_{\text{memory 项}}\Big) + \underbrace{T_{comm}}_{\text{通信项}} + \underbrace{T_{ovh}}_{\text{开销项}}
+T_{step} \approx \max\Big(\underbrace{\frac{2P_{act}(b+n_p) + F_{attn}}{\eta_c\, C}}_{\text{compute}},\ \underbrace{\frac{W + s_{kv}\sum_i c_i}{\eta_m\, B_{mem}}}_{\text{memory}}\Big) + \underbrace{T_{comm}}_{\text{communication}} + \underbrace{T_{ovh}}_{\text{overhead}}
 $$
 
-一步的时间由四项组成。decode 通常受 memory 项限制，prefill 受 compute 项限制；模型被切到多张卡上之后出现通信项；GPU 步时很短时，CPU 侧的开销项会变得显著。本节的技术分别针对其中一项。
+一步的时间由四项组成。decode 通常受 memory 项限制，prefill 受 compute 项限制；模型被切到多张卡上之后出现 communication 项；GPU 步时很短时，CPU 侧的 overhead 项会变得显著。本节的技术分别针对其中一项。
 
 ### 1.1 计算与访存项：每步少算、少读
 
@@ -123,7 +123,7 @@ $$
 | CP / SP  | 序列     | 不变（与其他组合） | KV 环形传递 / all-gather   | 降低长 prefill 的 TTFT  | 超长上下文               |
 | DP       | 请求     | $W$（完整副本）    | 无（MoE 中与 EP 组合时有） | 不变                    | 扩展吞吐                 |
 
-TP、EP、CP 直接改变单步时间；PP 主要用来放下更大的模型（显存容量）；DP 不改变单步时间，扩展的是服务能力 $\mu$（排队、吞吐）。它们放在一起，是因为实际部署中总是组合使用。EPLB 与 Attention–FFN Disaggregation 也放在这里：前者让一步不再被最慢的 rank 拖住，后者把 attention 与 FFN 拆到不同的 GPU 上。
+TP、EP、CP 直接改变 Step Time；PP 主要用来放下更大的模型（Memory Capacity）；DP 不改变 Step Time，扩展的是 service rate $\mu$（Queueing、Throughput & Cost）。它们放在一起，是因为实际部署中总是组合使用。EPLB 与 Attention–FFN Disaggregation 也放在这里：前者让一步不再被最慢的 rank 拖住，后者把 attention 与 FFN 拆到不同的 GPU 上。
 
 #### Tensor Parallelism (TP)
 
@@ -149,7 +149,7 @@ TP、EP、CP 直接改变单步时间；PP 主要用来放下更大的模型（�
 
 - **机制**：把 MoE 的专家分布到 $e$ 张卡上。每层先用 all-to-all 把 token 发送（dispatch）到它选中的专家所在的卡，计算后再用 all-to-all 收回（combine）。attention 部分通常采用 DP（每个 rank 处理不同的请求），避免 MLA 等结构在 TP 下的 KV 复制问题。
 - **收益**：每张卡存放的专家更少；更重要的是，在大规模 EP（wide EP）中，来自所有 DP rank 的 token 汇集到每个专家上，单个专家的有效 batch 变大，decode 中的专家 GEMM 从 memory-bound 向 compute-bound 移动，效率提高。
-- **代价**：all-to-all 通信（B5）；专家负载不均（B10），最慢的那张卡决定整层的时间；参与的 GPU 越多，一张卡故障影响的范围越大（供给）。
+- **代价**：all-to-all 通信（B5）；专家负载不均（B10），最慢的那张卡决定整层的时间；参与的 GPU 越多，一张卡故障影响的范围越大（Supply）。
 - **适用**：大规模 MoE 模型，需要高带宽互联（大 NVLink 域或高速 RDMA）。
 
 #### Sequence / Context Parallelism (SP, CP)
@@ -163,7 +163,7 @@ TP、EP、CP 直接改变单步时间；PP 主要用来放下更大的模型（�
 
 #### Data Parallelism (DP)
 
-`Partition · μ（服务能力）` · B1 · Router、Cluster Manager、Scheduler
+`Partition · μ（service rate）` · B1 · Router、Cluster Manager、Scheduler
 
 - **机制**：部署多个完整副本，把请求分给不同的副本。每个副本内部还可以组合 TP / PP；MoE 中 attention 的 DP 与专家的 EP 组合。
 - **收益**：吞吐近似线性扩展；副本之间没有通信。
@@ -188,7 +188,7 @@ TP、EP、CP 直接改变单步时间；PP 主要用来放下更大的模型（�
 - **代价**：每层两次跨设备通信，对互联要求极高；需要足够多的 micro-batch 隐藏通信。
 - **适用**：大规模 MoE。
 
-### 1.3 通信项
+### 1.3 Communication 项
 
 切分带来了通信。这一组技术降低通信本身的耗时，或者把它藏到计算后面，或者让需要通信的分片离得更近。
 
@@ -219,9 +219,9 @@ TP、EP、CP 直接改变单步时间；PP 主要用来放下更大的模型（�
 - **代价**：约束越多，集群的装箱问题越难，可能产生资源碎片；放置变化需要重启或迁移副本。
 - **适用**：多节点、异构集群。
 
-### 1.4 开销项：CPU 与运行时
+### 1.4 Overhead 项：CPU 与运行时
 
-开销项与 batch 大小、模型大小基本无关，所以**模型越小、GPU 越快，它的占比越高**。其中 Frontend 的几项（tokenize、detokenize、结构化输出）落在请求时延的 $T_{fe}$ 上，但本质相同：都是 CPU 侧的开销，并且会与调度循环争抢 CPU。
+Overhead 项与 batch 大小、模型大小基本无关，所以**模型越小、GPU 越快，它的占比越高**。其中 Frontend 的几项（tokenize、detokenize、结构化输出）落在 Request Latency 的 $T_{fe}$ 上，但本质相同：都是 CPU 侧的开销，并且会与调度循环争抢 CPU。
 
 #### CUDA Graphs
 
@@ -229,7 +229,7 @@ TP、EP、CP 直接改变单步时间；PP 主要用来放下更大的模型（�
 
 - **机制**：一次 decode step 包含数百个 kernel，每次 launch 都有微秒级的 CPU 开销。CUDA Graph 把一整段 kernel 序列捕获下来，之后用一次 launch 重放。它要求 shape 和内存地址固定，因此通常为若干个 batch size 分别捕获，运行时把实际 batch 填充（pad）到最近的已捕获大小。attention 等难以静态化的部分可以留在图外（piecewise graph）。[vLLM Compilation][vllm-compilation]
 - **收益**：消除 launch 开销，decode 场景下的提升非常明显。
-- **代价**：显存（每个图都要占用）；启动时的捕获耗时会延长冷启动（影响供给）；padding 造成浪费；动态控制流难以捕获。
+- **代价**：显存（每个图都要占用）；启动时的捕获耗时会延长冷启动（影响 Supply）；padding 造成浪费；动态控制流难以捕获。
 - **适用**：decode 及小 batch。prefill 中每个 kernel 本身足够长，launch 开销占比很小。
 
 #### Graph Compilation / Shape Specialization
@@ -300,7 +300,7 @@ TP、EP、CP 直接改变单步时间；PP 主要用来放下更大的模型（�
 - **代价**：新 schema 第一次编译有延迟（体现在 TTFT 上）；mask 依赖上一步的 token，与 async scheduling、speculative decoding 组合时需要额外同步。
 - **适用**：工具调用、agent、数据抽取等结构化输出占比高的服务。
 
-## 2. 显存容量：让一步装下更多请求
+## 2. Memory Capacity：让一步装下更多请求
 
 $$
 \frac{W}{t} + \frac{s_{kv}}{t}\sum_{i\in\text{running}} c_i + M_{act} \le \eta_{cap}\cdot M,\qquad b_{max} \approx \frac{\eta_{cap} M t - W - M_{act}t}{s_{kv}\cdot \bar{c}}
@@ -317,7 +317,7 @@ $$
 原表中 KV Manager 的 **Paged KV Management** 与跨组件的 **PagedAttention** 是同一机制的两端：前者是分配，后者是 kernel 访问。
 
 - **机制**：早期系统按"最大可能长度"为每个请求预分配连续的 KV 空间，造成严重的内部碎片（预留了但没用）与外部碎片。PagedAttention 借鉴虚拟内存：KV 被切成固定大小的 block，按需分配，通过 block table 记录逻辑块到物理块的映射，attention kernel 通过块表访问不连续的 KV。[PagedAttention][paged-attention-paper]
-- **收益**：显存容量约束中的 $\eta_{cap}$ 大幅提高。论文中统计，已有系统 KV 显存的有效利用率只有约 20%–38%，PagedAttention 把浪费限制在每个请求的最后一个 block 内。$b_{max}$ 随之成倍增加，吞吐提升 2–4 倍。它同时让 block 级的共享（Prefix Caching、parallel sampling）成为可能。
+- **收益**：Memory Capacity 约束中的 $\eta_{cap}$ 大幅提高。论文中统计，已有系统 KV 显存的有效利用率只有约 20%–38%，PagedAttention 把浪费限制在每个请求的最后一个 block 内。$b_{max}$ 随之成倍增加，吞吐提升 2–4 倍。它同时让 block 级的共享（Prefix Caching、parallel sampling）成为可能。
 - **代价**：kernel 需要通过块表间接寻址；block size 是一个粒度权衡（T10）：越小内部碎片越少，但元数据更多、kernel 访存效率更低。
 - **适用**：普遍适用，已是事实标准。另一种思路 [vAttention][vattention] 利用 CUDA 虚拟内存接口，让 KV 在虚拟地址上保持连续，从而不必修改 kernel。
 
@@ -328,7 +328,7 @@ $$
 `Approximate · s_kv` · B4、B3 · KV Manager、GPU Workers
 
 - **机制**：用 FP8 / INT8 甚至 INT4 / INT2 存储 K 和 V。由于 Key 的离群值集中在少数 channel，[KIVI][kivi] 对 Key 按 channel 量化、对 Value 按 token 量化。
-- **收益**：$s_{kv}$ 减半或更多，显存容量约束中的 $b_{max}$ 相应增大（B4）；长上下文 decode 中 KV 读取占主导时，带宽压力也随之下降（B3）；P/D 分离与 KV offloading 的传输量也同步减小。
+- **收益**：$s_{kv}$ 减半或更多，Memory Capacity 约束中的 $b_{max}$ 相应增大（B4）；长上下文 decode 中 KV 读取占主导时，带宽压力也随之下降（B3）；P/D 分离与 KV offloading 的传输量也同步减小。
 - **代价**：长上下文检索类任务对 KV 精度敏感；attention kernel 内需要反量化；量化后的 KV 进入 prefix cache 后会被反复复用，误差会影响所有命中它的请求。
 - **适用**：容量是 binding constraint 的长上下文、高并发负载。FP8 KV 通常是性价比最高的第一步。
 
@@ -382,13 +382,13 @@ Tier 算子只扩大**非活跃**状态可用的容量：活跃 batch 的 KV 必
 - **代价**：被抢占请求的时延出现尖刺；重算或换出都是额外的工作。
 - **适用**：Preemption 是"乐观接收"的代价。另一种选择是保守接收（按最大输出长度预留 KV），从不抢占，但平时 $b$ 更小。选择哪种取决于输出长度的可预测性与抢占的实际频率。Recompute 与 Swap 的选择则可以用[主文](./optimizing-llm-inference-systems.md) 1.5 节的 $T_{recompute}/T_{load}$ 比值判断。
 
-## 3. 请求时延：减少每条请求的工作与步数
+## 3. Request Latency：减少每条请求的工作与步数
 
 $$
-\text{TTFT} = T_{fe} + T_{queue} + T_{prefill}\big(L_{in} - L_{hit}\big) + T_{xfer},\qquad \text{TPOT} \approx \frac{\mathbb{E}\big[T_{step}\ \big|\ \text{同批其他工作}\big]}{\tau}
+\text{TTFT} = T_{fe} + T_{queue} + T_{prefill}\big(L_{in} - L_{hit}\big) + T_{xfer},\qquad \text{TPOT} \approx \frac{\mathbb{E}\big[T_{step}\ \big|\ \text{co-batched work}\big]}{\tau}
 $$
 
-这里不讨论 $T_{queue}$（见第 4 节）与 $T_{fe}$（见 1.4），而是关注剩下的几项：要算的 token 数 $L_{in} - L_{hit}$、每步产出的 token 数 $\tau$、同批其他工作带来的干扰，以及 KV 的传输时间 $T_{xfer}$。
+这里不讨论 $T_{queue}$（见第 4 节）与 $T_{fe}$（见 1.4），而是关注剩下的几项：要算的 token 数 $L_{in} - L_{hit}$、每步产出的 token 数 $\tau$、co-batched work 带来的干扰，以及 KV 的传输时间 $T_{xfer}$。
 
 ### 3.1 少算：复用已有的结果
 
@@ -485,7 +485,7 @@ decode 每步都要读一遍全部权重，却只产出一个 token。提高 $\t
   - 候选的结构：一条链，或者一棵树（一次验证多个分支，[SpecInfer][specinfer]）。树能提高 $\tau$，但验证的 token 数更多。
 - **收益**：TPOT ≈ $T_{step}/\tau$。在 memory-bound 区间，验证 $k+1$ 个 token 的步时与验证 1 个 token 相差不大，所以 TPOT 显著降低（B8）。
 - **代价**：draft 的计算与被拒绝的验证计算都是浪费（T8）；需要为候选预留 KV 槽位，并在拒绝后回滚；每个请求每步的 token 数可变，使调度、CUDA Graph 与结构化输出的实现更复杂；draft model 本身占显存。
-- **适用**：低到中等 batch、对 TPOT 敏感、输出可预测（代码、抽取、改写、摘要中大量复制原文）的负载。**batch 很大时，算力变成 binding resource**（单步时间的 compute 项接管），被浪费的验证计算不再免费，收益会下降甚至变负。因此成熟的系统会按负载动态调整 $k$，甚至关闭推测。
+- **适用**：低到中等 batch、对 TPOT 敏感、输出可预测（代码、抽取、改写、摘要中大量复制原文）的负载。**batch 很大时，算力变成 binding resource**（Step Time 的 compute 项接管），被浪费的验证计算不再免费，收益会下降甚至变负。因此成熟的系统会按负载动态调整 $k$，甚至关闭推测。
 
 #### Jump-forward Decoding *（补充）*
 
@@ -496,7 +496,7 @@ decode 每步都要读一遍全部权重，却只产出一个 token。提高 $\t
 - **代价**：直接追加的 token 化方式可能与模型自己生成的不同，需要处理 tokenization 边界问题。
 - **适用**：schema 中固定文本较多的结构化输出。
 
-### 3.3 少受干扰：控制同批中的其他工作
+### 3.3 少受干扰：控制 co-batched work
 
 TPOT 是条件期望：一个请求的出字速度取决于它和谁在同一个 batch 里。Continuous Batching（见 5.1）让新请求的 prefill 与正在进行的 decode 出现在同一步中，于是产生了干扰。下面三项依次是：限制每步的 prefill 量、动态调整这个上限、把两个阶段彻底分开。
 
@@ -522,7 +522,7 @@ TPOT 是条件期望：一个请求的出字速度取决于它和谁在同一个
 
 #### Prefill/Decode Disaggregation
 
-`Specialize · 同批干扰` · B7 · Router、Cluster Manager、Scheduler、KV Manager、GPU Workers、Shared KV（可选）
+`Specialize · co-batched work` · B7 · Router、Cluster Manager、Scheduler、KV Manager、GPU Workers、Shared KV（可选）
 
 - **机制**：prefill 与 decode 由不同的资源池执行。请求先在 prefill 实例上完成 prefill 并生成首 token，KV 通过 KV Transfer 交给 decode 实例，后者继续生成。[DistServe][distserve]、[Splitwise][splitwise]、[Mooncake][mooncake]
 - **收益**：
@@ -574,13 +574,13 @@ P/D 分离、跨副本复用、offloading 与迁移都要搬运 KV。$T_{xfer}$ 
 - **代价**：每 token 一次的网络发送与 detokenize 开销，通常把多个 token 合并成一个 chunk 来摊销；网关和代理需要支持流式。
 - **适用**：所有交互式服务。
 
-## 4. 排队：让请求少等
+## 4. Queueing：让请求少等
 
 $$
 \mathbb{E}[T_{queue}] \approx \frac{\rho}{1-\rho}\cdot\frac{c_a^2+c_s^2}{2}\cdot\mathbb{E}[S],\qquad \rho = \frac{\lambda}{\mu_{eff}}
 $$
 
-排队由利用率 $\rho$ 与变异系数 $c_a$、$c_s$ 决定。提高服务能力 $\mu$ 的技术分布在前面几节；本节关注另外三条路：控制进入系统的工作、改变服务的顺序、让各副本的负载均衡。
+Queueing 由利用率 $\rho$ 与变异系数 $c_a$、$c_s$ 决定。提高 service rate $\mu$ 的技术分布在前面几节；本节关注另外三条路：控制进入系统的工作、改变服务的顺序、让各副本的负载均衡。
 
 ### 4.1 控制进入的工作
 
@@ -591,7 +591,7 @@ $$
 `Shape · λ` · B1、B11 · Frontend、Router、Scheduler
 
 - **机制**：在入口处估计接收这条请求后的系统状态（队列长度、待处理 prefill token 数、KV 使用率、预计等待时间），如果预计无法满足 SLO，就直接拒绝（HTTP 429）、降级（换小模型、截断上下文）或者放入低优先级队列。
-- **收益**：保护已接收请求的 Goodput。过载时（$\rho>1$），排队模型中的等待时间无界增长，**所有**请求都会违约，Goodput 趋近于 0。Admission Control 把 $\rho$ 压回 1 以下，使 Goodput 停留在系统容量附近，而不是崩塌。
+- **收益**：保护已接收请求的 Goodput。过载时（$\rho>1$），Queueing 模型中的等待时间无界增长，**所有**请求都会违约，Goodput 趋近于 0。Admission Control 把 $\rho$ 压回 1 以下，使 Goodput 停留在系统容量附近，而不是崩塌。
 - **代价**：被拒绝的用户；估计不准时会误拒或漏拒；客户端的自动重试可能形成重试风暴，需要配合 `Retry-After` 与指数退避。
 - **适用**：突发流量超过容量、而扩容还没跟上的窗口期。它不是容量不足的长期解法。
 
@@ -678,11 +678,11 @@ $$
   - 负载纠偏（B10）：路由时的决策可能因为输出长度不可预测而变差，迁移可以事后修正。
   - 碎片整理：把小请求移走，为长请求腾出连续的容量。
   - 优先级隔离：把高优先级请求移到空闲副本。
-  - 缩容排空（供给）：迁走请求后再关闭实例，而不是等待或中断。
+  - 缩容排空（Supply）：迁走请求后再关闭实例，而不是等待或中断。
 - **代价**：传输带宽；迁移期间两端都占用内存；实现复杂（状态、输出流的衔接）。
 - **适用**：输出长度差异大、负载不均明显、需要频繁扩缩容的场景。
 
-## 5. 吞吐与成本：让同样的资源服务更多请求
+## 5. Throughput & Cost：让同样的资源服务更多请求
 
 $$
 \text{Throughput} \approx \sum_{j=1}^{N_{ready}(t)} \frac{b_j\cdot\tau}{T_{step,j}},\qquad \text{Cost per token} = \frac{\text{price}\cdot\int N(t)\,dt}{\text{tokens served}}
@@ -740,7 +740,7 @@ $$
 
 `Provision · C、B_mem、M、B_net` · B2、B3、B4、B5 · Cluster Manager
 
-按单步时间与显存容量两个关系选择资源形状：
+按 Step Time 与 Memory Capacity 两个关系选择资源形状：
 
 - **B3 主导**（decode、TPOT）：看 $B_{mem}$，以及每美元的带宽。
 - **B4 主导**（长上下文、大模型）：看显存容量，例如选择 141 GB 的 H200 而不是 80 GB 的 H100，可能直接改变是否需要多卡、需要多大的 TP。
@@ -748,13 +748,13 @@ $$
 - **B5 主导**（大 TP、大 EP、P/D）：看互联。机柜级的大 NVLink 域让 wide EP 可以完全在 NVLink 内完成。
 - **B9 + 容量**（前缀复用）：便宜的 DRAM / SSD 层级可能比更多 GPU 更划算，因为它扩大的是缓存容量（Tier 算子）。
 
-## 6. 供给：让资源在需要时可用
+## 6. Supply：让资源在需要时可用
 
 $$
 \mu_{eff}(t) = N_{ready}(t)\cdot\mu_{replica},\qquad N_{ready}(t) \approx N_{target}(t - T_{scale}) - N_{failed}(t)
 $$
 
-供给的问题有两类：**需求变化时供给跟不上**（$T_{scale}$），以及**供给意外减少**（$N_{failed}$）。
+Supply 的问题有两类：**需求变化时 Supply 跟不上**（$T_{scale}$），以及 **Supply 意外减少**（$N_{failed}$）。
 
 ### 6.1 跟上需求
 
@@ -859,7 +859,7 @@ $$
 | Pipeline Parallelism (PP)                                            | 1.2  | Partition · W/p（容量）              | B4                | 3.8             |
 | Expert Parallelism (EP)                                              | 1.2  | Partition · 每专家 batch、W/e        | B4、B3            | 3.8             |
 | Sequence / Context Parallelism (SP, CP)                              | 1.2  | Partition · 长 prefill 的 compute 项 | B2、B4            | —               |
-| Data Parallelism (DP)                                                | 1.2  | Partition · μ（服务能力）            | B1                | 3.8             |
+| Data Parallelism (DP)                                                | 1.2  | Partition · μ（service rate）        | B1                | 3.8             |
 | Expert Load Balancing (EPLB)                                         | 1.2  | Relocate · 各 rank 的负载            | B10               | 3.8             |
 | Attention–FFN Disaggregation *（补充）*                              | 1.2  | Specialize · compute / memory 项     | B3、B5            | 3.8             |
 | Collective Communication Optimization                                | 1.3  | Specialize · T_comm                  | B5                | 3.8             |
@@ -891,7 +891,7 @@ $$
 | Jump-forward Decoding *（补充）*                                     | 3.2  | Eliminate · 串行步数                 | B8                | 3.1、3.7        |
 | Chunked Prefill / Mixed Prefill–Decode Batching                      | 3.3  | Partition · n_p                      | B7                | 3.2             |
 | Adaptive Token Budgeting                                             | 3.3  | Partition · n_p（动态）              | B7、B1            | 3.2             |
-| Prefill/Decode Disaggregation                                        | 3.3  | Specialize · 同批干扰                | B7                | 3.9             |
+| Prefill/Decode Disaggregation                                        | 3.3  | Specialize · co-batched work         | B7                | 3.9             |
 | KV Transfer                                                          | 3.4  | Relocate · T_xfer                    | B5                | 3.9             |
 | Topology-aware Transfer                                              | 3.4  | Relocate · T_xfer                    | B5                | 3.9             |
 | Multi-NIC Bandwidth Aggregation                                      | 3.4  | Partition · T_xfer                   | B5                | 3.9             |
@@ -933,8 +933,8 @@ $$
 | 特征层面 / 并行的 drafter      | [EAGLE-3][eagle3]、[DFlash][dflash]                               | Speculate · τ                                              | drafter 融合多层特征直接预测；或用 block diffusion 一次并行生成整段候选             |
 | Megakernel                     | [Mirage Persistent Kernel][mpk]                                   | Overlap · T_ovh                                            | 把整个模型编译成一个常驻 kernel，在 SM 级别调度任务，消除 launch 与算子间的空隙     |
 | 混合 batch 的 attention kernel | [POD-Attention][pod-attention]                                    | Overlap · compute 与 memory 项                             | 同一个 kernel 中同时执行 prefill 与 decode 的 attention，同时利用算力与带宽         |
-| GPU 内的 P/D 分离              | [semi-PD][semi-pd]                                                | Specialize · 同批干扰                                      | 按 SM 划分 prefill 与 decode，共享权重与 KV，不需要传输                             |
-| 多模态的三段分离               | [EPD Disaggregation][epd]                                         | Specialize · 同批干扰                                      | 把视觉编码器从 prefill / decode 中再拆出来，单独扩缩容                              |
+| GPU 内的 P/D 分离              | [semi-PD][semi-pd]                                                | Specialize · co-batched work                               | 按 SM 划分 prefill 与 decode，共享权重与 KV，不需要传输                             |
+| 多模态的三段分离               | [EPD Disaggregation][epd]                                         | Specialize · co-batched work                               | 把视觉编码器从 prefill / decode 中再拆出来，单独扩缩容                              |
 | 按层切换并行方式               | [Helix Parallelism][helix-parallelism]                            | Partition · 长上下文的 memory 项                           | attention 部分沿 KV 维度并行（超长上下文），FFN 部分用 TP / EP，同一组 GPU 逐层切换 |
 | KV 传输的 I/O 效率             | [Strata][strata]、[CacheGen][cachegen]                            | Eliminate / Approximate · T_xfer                           | 解耦 GPU 与主机上的 KV layout 以保持大块传输；把 KV 编码压缩后再在网络上传输        |
 | Agent 的 KV 保留               | [Continuum][continuum]、[KVFlow][kvflow]                          | Reorder + Tier · L_hit                                     | 工具调用期间按 TTL 保留 KV；根据 workflow 结构做淘汰与预取                          |
@@ -949,7 +949,7 @@ $$
 用主文 Level 1 的框架读这些趋势，可以看到几条清晰的主线：
 
 - **模型设计正在吸收越来越多的 serving 成本。** MLA、DSA、混合 linear attention 都是在模型设计阶段直接缩小 $s_{kv}$ 与 attention 的读取量，也就是从源头缓解 B3 与 B4。系统侧的代价是：KV 的形状越来越不规整，内存管理（Jenga、Marconi）与 kernel（FlashMLA）都要随之重新设计。
-- **Specialize 算子被切得越来越细**：从 P/D，到 attention / FFN，再到编码器、SM 级别的划分。每切一次都消除一类干扰，但 T7（比例失调、灵活性下降）的代价也同步上升，于是又需要弹性的供给（动态调整比例、角色切换）来补偿。
+- **Specialize 算子被切得越来越细**：从 P/D，到 attention / FFN，再到编码器、SM 级别的划分。每切一次都消除一类干扰，但 T7（比例失调、灵活性下降）的代价也同步上升，于是又需要弹性的 Supply（动态调整比例、角色切换）来补偿。
 - **KV 正在成为一种分层的、在网络中流动的数据对象。** 主文 1.5 节的 $T_{recompute}/T_{load}$ 比值决定了这一切是否值得；而模型侧 $s_{kv}$ 的持续缩小，正在让比值进一步偏向"载入"。
 - **Agent 改变的是 Workload**：调用之间有工具调用的间隔，调用之间强相关，完成时间比单次时延更重要。于是调度的单位从"请求"变成了"程序"，T3 也多了时间维度（工具调用期间保留还是丢弃 KV）。
 
