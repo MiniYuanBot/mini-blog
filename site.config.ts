@@ -37,6 +37,11 @@ export const friends: {
       name: 'Kristina',
       url: 'https://itskristina.space/',
       recommendation: 'I solemnly swear I am up to no good.'
+    },
+    {
+      name: 'semt0',
+      url: 'https://semt0.github.io/',
+      recommendation: 'Stay curious. Keep learning.'
     }
   ];
 

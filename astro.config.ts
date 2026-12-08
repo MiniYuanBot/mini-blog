@@ -33,7 +33,10 @@ export default defineConfig({
         }],
       ],
     }),
-    shikiConfig: { themes: { light: 'github-light', dark: 'github-dark' } },
+    shikiConfig: {
+      themes: { light: 'github-light', dark: 'github-dark' },
+      langAlias: { cuda: 'cpp' },
+    },
   },
   image: { responsiveStyles: true },
 });

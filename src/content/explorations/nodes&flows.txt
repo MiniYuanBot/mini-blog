@@ -1,0 +1,515 @@
+### 5. Component Tree
+
+Nodes
+
+- Inference System　组件树的根节点。
+- Execution Plane、Control Plane (optional)、Shared KV (optional)　系统的三个顶层组成部分，分别承担请求执行、部署管理和跨 Engine 缓存共享。
+- Frontend、Router (optional)、Engine　执行面的组件，分别承担输入输出、实例选择和模型推理。
+- Scheduler、KV Manager、Weight Manager、Executor、GPU Workers　Engine 内部分别负责调度、本地 KV 管理、权重加载与放置、执行组织和 GPU 计算。
+- KV Connector (optional)　Engine 与外部交换 KV 的出入口，分为 Scheduler-side Connector 与 Worker-side Connector。
+- Cluster Manager、Discovery　控制面中负责副本管理和端点发现的组件。
+- KV Store、KV Transfer、KV Events　Shared KV 中负责保存、搬运和报告变化的组件。
+- Store Transfer、Peer Transfer　KV Transfer 的两个子组件，分别负责 Engine 与 KV Store 之间、Engine 与 Engine 之间的搬运。
+
+Flows
+
+- Inference System → Execution Plane、Control Plane、Shared KV（包含）系统由这些顶层部分组成。
+- Execution Plane → Frontend、Router、Engine（包含）三个组件归属执行面。
+- Engine → Scheduler、KV Manager、Weight Manager、Executor、GPU Workers、KV Connector（包含）六个组件归属 Engine，其中 KV Connector 可选。
+- KV Connector → Scheduler-side Connector、Worker-side Connector（包含）按运行位置划分：前者与 Scheduler 同进程，后者位于每个 GPU Worker 进程。
+- Control Plane → Cluster Manager、Discovery（包含）两个组件归属控制面。
+- Shared KV → KV Store、KV Transfer、KV Events（包含）三个组件归属共享 KV 服务。
+- KV Transfer → Store Transfer、Peer Transfer（包含）按搬运的两端划分。
+
+## Level 3 · Component Internals
+
+### 6. Frontend
+
+Nodes
+
+- Client Request　客户端提交的 API 请求。
+- Validate Request　检查请求格式、必需字段和参数是否合法。
+- Tokenize Input　将输入编码为模型使用的 token IDs。
+- Dispatch　负责把准备好的请求提交给下游。
+- Router　接收编码后的请求并选择 Engine。
+- Engine　提供生成的 token 和完成通知。
+- Detokenize Output　把输出 token IDs 增量转换为文本。
+- Streaming　组织并发送流式响应片段。
+- Client Stream　客户端实际接收到的响应流。
+
+Flows
+
+- Client Request → Validate Request（数据）校验器收到原始请求体和生成参数。
+- Validate Request → Tokenize Input（数据）校验通过的消息或提示词交给 tokenizer。
+- Tokenize Input → Dispatch（数据）编码后的 token IDs 和请求参数交给提交模块。
+- Tokenized request（数据）从 Dispatch 到 Router 的这条边明确标的是请求载荷。Dispatch 作为节点名描述该模块执行的操作。
+- Tokens / finish（数据＋控制）Engine 返回 token IDs，并在结束时通知 Frontend 收尾。
+- Text chunks（数据）Detokenize Output 把已经能够解码的文本片段交给 Streaming。
+- Streaming → Client Stream（数据）流式响应片段发送给客户端。一个片段可以包含多个 token 对应的文本。
+
+补充 Flows
+
+- API request、Valid input、Token IDs（数据）校验器接收原始请求，将通过校验的输入交给 tokenizer，再把编码后的 IDs 交给 Dispatch。
+- Direct request（数据）单 Engine 部署可由 Dispatch 直接将 token IDs 和生成参数提交给 Engine。
+- Tokens、Finish、Stream chunks（数据、控制、数据）返回的 token 经反分词得到文本片段。收到完成信号后，Streaming 发出最后的可用片段并结束 Client Stream。
+
+### 7. Router
+
+Nodes
+
+- Frontend　向 Router 提交请求。
+- Candidate Filter　筛出模型匹配、状态就绪等条件合格的 Engine。
+- Selection　在候选实例中选出本次派发目标。
+- Discovery　提供当前就绪的实例集合。
+- Engine　上报自身负载，也可以成为最终选中的目标。
+- Cache Index　记录哪些前缀可能在哪些位置复用。
+
+Flows
+
+- Tokenized request（数据）Frontend 将 token IDs、模型标识和请求参数交给 Candidate Filter。
+- Candidate Filter → Selection（数据）筛选后的候选 Engine 集合交给 Selection。
+- Ready engines（数据，图为虚线）Discovery 提供可用实例及端点元数据。
+- Load（数据，图为虚线）Engine 提供队列长度、运行请求数或预计等待时间等负载信息。
+- Prefix locations（数据，图为虚线）Cache Index 提供匹配前缀的位置，帮助 Selection 估计缓存收益。
+- Dispatch（控制，图为实线）Selection 确定目标后，触发向该 Engine 提交请求。
+
+补充 Flows
+
+- Watch engines（控制）Router 向 Discovery 订阅就绪实例的变化，Candidate Filter 使用返回的 Ready engines。一份订阅可以服务后续多条请求。
+- Candidates（数据）通过筛选的 Engine ID 和端点从 Candidate Filter 交给 Selection。
+- Lookup prefix（控制）使用前缀亲和路由时，Selection 用请求的前缀键查询 Cache Index，Prefix locations 返回候选位置。该查询也可以在 Router 本地执行。
+- Request、Dispatch（数据、控制）Selection 将编码后的请求交给选定实例，并触发提交。
+
+### 8. Scheduler
+
+Nodes
+
+- Waiting Queue　等待首次执行或重新获得资源的请求。
+- Running Requests　已经开始、仍需继续推进的请求。
+- Batch Selection　从两类请求中挑出本步候选工作。
+- KV Check　检查候选工作所需的 KV 空间能否得到满足。
+- KV Manager　执行块预留、释放和回收。
+- Executor　执行已经确定的 prefill/decode 计划。
+- State Update　根据执行结果更新请求进度和完成状态。
+- Frontend　接收本步产生的对外输出。
+
+Flows
+
+- Waiting Queue → Batch Selection（数据）提供等待请求及其输入长度、已缓存前缀等调度信息。
+- Running Requests → Batch Selection（数据）提供活跃请求及各自进度，使它们能够参与下一步。
+- Fit token budget（控制＋数据）Batch Selection 按本步 token 预算裁定候选工作量，再把选出的请求和 token 数交给 KV Check。
+- Reserve / reclaim（控制＋数据）KV Check 请求 KV Manager 预留或回收块，反向返回成功与否、可用块等信息。
+- Defer / preempt（控制，图为实线）资源不足时，延后候选请求，或抢占运行中的请求并使其重新等待。
+- Prefill / decode plan（数据）通过检查后，将本步各请求要执行的 prefill 或 decode 工作交给 Executor。
+- Step output（数据）Executor 将本步结果交给 State Update。
+- Continue（控制，图为实线）尚未完成的请求保留在 Running Requests 中，参加后续调度。
+- Release on finish（控制，图为实线）请求完成后，通知 KV Manager 释放该请求的块引用。
+- Tokens / finish（数据＋控制）State Update 把 token 返回 Frontend，并在请求结束时通知其关闭对应输出流。
+
+补充 Flows
+
+- Request、Queued requests、Active requests（数据）Router 提交的新请求先进入 Waiting Queue。Batch Selection 从等待队列和活跃集合取得候选请求及各自的执行进度。
+- Budgeted batch（数据）Batch Selection 把满足本步 token 预算的候选请求及 token 数交给 KV Check。
+- Block IDs / status（数据）KV Manager 将分配结果与可用块 ID 返回 KV Check。预留失败时，Scheduler 才需要考虑延后或抢占。
+- Stop（控制）State Update 检查到结束 token 或长度上限后，将请求转入 Finished。Finished 分支通过 Release on finish 释放块引用。
+- Tokens、Finish（数据、控制）State Update 交付本步可返回的 token，Finished 分支向 Frontend 发出一次完成信号。
+
+### 9. KV Manager
+
+Nodes
+
+- Scheduler　发起前缀查找、序列扩容或引用释放。
+- Local Prefix Index　记录本 Engine 已缓存的前缀与本地块之间的对应关系。
+- Block Allocation　为尚无存储位置的 token 分配块。
+- Free Pool　保存当前可分配的块编号。
+- Block Table　记录一条序列的逻辑块位置对应哪个物理块。
+- Reclaim / Evict　处理引用释放、容量回收和缓存驱逐。
+- VRAM　GPU 显存，主要由 Model Weights 和 GPU KV Blocks 分占。KV Manager 子图中的节点都只是元数据，VRAM 子图中的才是真实数据。
+- Model Weights　由 Weight Manager 写入的权重，加载后大小固定，决定了 KV 还能用多少显存。
+- GPU KV Blocks　扣除权重和运行时开销后，剩余显存被切分成的固定大小物理块，实际承载 K/V 张量。
+- GPU Workers　按 Block IDs 读写 GPU KV Blocks 的唯一计算方。KV Manager 本身不读写 VRAM。
+- KV Connector　Engine 与外部交换 KV 的出入口。KV Manager 只为它准备目标块，搬运由它驱动，见第 10 节。
+- KV Events　接收本地前缀块的新增与驱逐事件。
+- Weight Manager　加载权重，并把剩余显存告知 KV Manager，决定 KV 块池的大小。
+
+Flows
+
+- Check prefix（控制，图为实线）Scheduler 发起本地前缀查找。用于查找的 token 前缀或哈希键属于数据。
+- Grow sequence（控制，图为实线）序列增长到需要更多空间时，Scheduler 请求分配新块。
+- Release refs（控制，图为实线）Scheduler 要求减少该请求持有的块引用。
+- Hit（数据）Local Prefix Index 将命中的块 ID 或块映射提供给 Block Table，使已有块能被复用。
+- Missing blocks（数据）未命中的 token 范围或所需块数交给 Block Allocation。
+- Free Pool → Block Allocation（数据）分配器从空闲池取得可用块 ID。
+- Memory budget（数据）Weight Manager 告诉 KV Manager 扣除权重和运行时开销后剩余的显存，KV Manager 据此确定物理块总数并初始化 Free Pool。
+- New blocks（数据）新分配的块 ID 登记进 Block Table。
+- Pressure（控制）分配时发现空间紧张，触发 Reclaim / Evict。具体的剩余块数属于状态数据。
+- Zero refs（状态条件＋控制）引用数归零表示块具备回收资格。回收时把块 ID 交回 Free Pool，使其可再次分配。
+- Evict（控制）选定缓存块驱逐后，通知 Local Prefix Index 移除对应条目。
+- Block IDs（数据）Block Table 把当前请求的块编号返回 Scheduler，供构造 step plan。
+- Load / shard weights（控制）Weight Manager 把权重写入 VRAM。画出它是为了说明 GPU KV Blocks 的容量来自哪里：VRAM 减去 Model Weights 与运行时开销。
+- Indexes（映射关系）Free Pool 中的每个块 ID 对应 GPU KV Blocks 中的一个物理块。块池在 Engine 启动时按 Memory budget 一次性划分好，之后只在元数据层面分配与回收。
+- Maps to（映射关系）块表中的编号指向实际 GPU KV Blocks。
+- Read / write K/V（双向数据）GPU Workers 按 Scheduler 下发的 Block IDs 读取历史 K/V，并把新算出的 K/V 写入对应的块。
+- Index full blocks（控制，附带元数据）块填满并可复用时，触发前缀索引登记。登记内容是前缀键及块 ID。
+- Load / save K/V（双向数据）外部 KV 经 KV Connector 写入事先分配好的块，或从块中读出存往外部（offload、存入 KV Store、交给其他 Engine）。KV Manager 不参与数据搬运，只负责两件事：接收前分配好目标块；搬运未完成时不回收这些块。
+- Cache changes（事件数据）Local Prefix Index 登记或移除前缀条目时，把变化通知 KV Events，供 Router 维护全局的 Cache Index。
+
+补充 Flows
+
+- Free block IDs（数据）分配器从 Free Pool 取得可复用的物理块编号，再将新映射写入 Block Table。
+
+### 10. KV Connector
+
+Nodes
+
+- Scheduler　询问外部命中、提供已分配的块、在请求结束时询问是否可以释放块。
+- Hit Lookup　查询外部能提供多少 token 的 KV，与 KV Manager 的 Local Prefix Index（只管本地）互补。
+- Transfer Planner　根据已分配的块，为每个 step 生成搬运计划。
+- Finish Policy　请求结束时决定其块能否立即释放；块还在保存或等待对端读取时要求延迟释放。
+- KV Transfer　实际在 Engine 与外部之间搬运 KV。
+- Executor　把搬运计划随 step plan 下发，并把完成情况随 Step output 带回。
+- Load KV、Save KV　Worker-side Connector 中按计划逐层加载、保存 K/V 的部分。
+- Completion Tracker　汇总各请求的搬运进度，所有层、所有 GPU Worker 完成后才报告完成。
+- GPU Workers　在每层计算前后调用 Connector 的钩子。
+- GPU KV Blocks　K/V 数据的来源或目的地。
+
+Flows
+
+- Lookup external KV / External hits（控制、数据）Scheduler 在调度新请求时询问外部命中长度，命中部分不再需要 prefill。
+- Query（双向，控制＋元数据）Hit Lookup 经 KV Transfer 查询外部 KV 的位置与长度，例如 Store Transfer 查询 Block Directory。
+- Allocated blocks（数据）KV Manager 为外部命中的 token 分配好本地块后，由 Scheduler 交给 Transfer Planner。
+- Connector metadata（数据）搬运计划随 step plan 一起经 Executor 下发到各 GPU Worker 上的 Worker-side Connector。
+- Before / after layer i（控制）GPU Workers 在第 i 层计算前等待该层 K/V 加载完毕，计算后把该层 K/V 交给 Save KV，使传输与计算重叠。
+- Remote K/V / Local K/V（数据）经 KV Transfer 进出的 K/V 数据。
+- K/V into blocks / K/V from blocks（数据）Load KV 把数据写入事先分配好的块，Save KV 从块中读出数据。
+- Load done / Save done（控制）各层搬运完成后通知 Completion Tracker。
+- Finished transfers（数据）完成的请求 ID 随 Step output 回到 Scheduler：加载完成的请求可以进入调度，保存完成的请求可以释放块。
+- Request finished / Free now / delay free（控制、数据）请求结束时 Scheduler 询问 Finish Policy，后者决定立即释放还是等搬运完成后再释放。
+
+补充 Flows
+
+- KV Connector 只有在 Engine 需要与外部交换 KV 时才存在，例如 offload、Shared KV Store、跨 Engine 拉取前缀，以及 Disaggregated 部署中的交接。同一套接口背后可以接不同实现，vLLM 的 KV Connector 即如此设计。
+
+### 11. Weight Manager
+
+Nodes
+
+- Cluster Manager (optional)　提供 Launch config。静态部署时没有该节点，Launch config 来自 Engine 的启动参数。
+- Checkpoint Store　保存模型权重文件的存储，例如本地磁盘、共享文件系统或对象存储。
+- Loader　接收 Launch config，按其中的模型、版本、并行方式读取权重文件。
+- Shard / Convert　按并行策略（TP / PP 等）切分权重，必要时转换数据类型或量化格式，并决定每份 shard 放到哪张 GPU。
+- Memory Accounting　统计权重放置后各 GPU 的剩余显存。
+- Model Weights　驻留在 VRAM 中的权重张量。
+- GPU Workers　计算时读取权重。
+- KV Manager　接收剩余显存预算，据此确定 KV 块池大小。
+- Discovery　接收副本的就绪状态。
+
+Flows
+
+- Launch config（数据）Engine 启动时收到的配置，包含模型、版本、并行策略等信息。Engine 内部由 Weight Manager 的 Loader 接收。
+- Weight files（数据）Loader 按 Launch config 从 Checkpoint Store 读取权重文件。
+- Raw tensors（数据）Loader 将读出的张量交给 Shard / Convert。
+- Write params（数据）每张 GPU 对应的 shard 写入 VRAM，成为 Model Weights。实际的拷贝由各 GPU 所在进程完成，Weight Manager 只决定哪份权重放到哪里。
+- Placed shards（数据）Shard / Convert 把每张 GPU 上实际放置的权重大小交给 Memory Accounting。
+- Parameters（数据）GPU Workers 在每个 execution step 读取所需的权重张量。
+- Memory budget（数据）Memory Accounting 把扣除权重和运行时开销后的剩余显存告诉 KV Manager。
+- Readiness（数据）权重加载完成后，副本才可以向 Discovery 报告就绪。
+
+补充 Flows
+
+- Model Weights 与 GPU KV Blocks 共同占用 VRAM。权重加载后基本不变，KV 随请求增减而变化。权重占得越多，能同时容纳的 KV 就越少，这也是 Weight Quantization 能提升并发的原因之一。
+
+### 12. Executor
+
+Nodes
+
+- Scheduler　提供 step plan，接收 step output。
+- Prepare Inputs　根据计划整理 token、位置及块表等执行输入。
+- Dispatch Batch　将准备好的 batch 提交给 Workers。
+- GPU Workers　运行当前 batch。
+- Collect Results　收集并整理 Worker 返回的结果。
+
+Flows
+
+- Step plan（数据）Scheduler 将本步处理哪些请求、哪些 token 的计划交给 Prepare Inputs。
+- Tokens / block tables（数据）Prepare Inputs 将输入 token 和 KV 块映射交给 Dispatch Batch。
+- Dispatch Batch → GPU Workers（控制＋数据）提交调用触发 Worker 开始执行，调用携带本批输入张量或其引用。
+- Results（数据）GPU Workers 把计算结果返回 Collect Results。
+- Step output（数据）Collect Results 将结果整理为 Scheduler 能按请求消费的本步输出。
+
+补充 Flows
+
+- Batch inputs、Execute batch（数据、控制）Dispatch Batch 交付输入张量或缓冲区引用，再触发 Worker 执行本步。返回的 Results 由 Collect Results 汇总。
+
+### 13. GPU Workers
+
+Nodes
+
+- Executor　提交 batch，接收输出 token IDs。
+- Model Runner　驱动模型的一步执行。
+- GPU Kernels　执行矩阵乘、attention 等具体运算。
+- Model Weights　驻留在 VRAM 中、由 Weight Manager 加载的模型权重。
+- GPU KV Blocks　与 Model Weights 同处 VRAM，保存请求历史 K/V 和本步新增 K/V。
+- Peer Workers　模型分片时参与同一次计算的其他 Workers。
+- Sampler　根据 logits 和采样参数选出输出 token。
+
+Flows
+
+- Run batch（控制，图为实线）Executor 要求 Model Runner 执行这一批请求。
+- Launch（控制，图为实线）Model Runner 发起 GPU kernel 执行。
+- Parameters（数据）Model Weights → GPU Kernels，Kernels 读取本次运算需要的权重张量。
+- Read / write（双向数据）Kernels 读取历史 K/V，并把本步新计算的 K/V 写入 GPU KV Blocks。
+- If sharded（条件依赖＋数据）模型分片时才有这条通信路径，实际交换的是激活、部分和等中间张量。
+- Logits（数据）GPU Kernels 将候选 token 的分数交给 Sampler。
+- Token IDs（数据）Sampler 将选中的 token ID 返回 Executor。
+
+补充 Flows
+
+- Batch inputs、Run batch（数据、控制）Executor 将批次输入交给 Model Runner，并发起执行。
+- Input tensors、Launch（数据、控制）Model Runner 给 GPU Kernels 提供 token、位置、块表等输入，并提交 kernel 启动操作。Parameters 是 kernel 从模型权重读取的参数。
+- Intermediate tensors（双向数据）模型分片时，Peer Workers 交换激活或部分计算结果，具体张量取决于并行方式。
+- Sampling params（数据）Model Runner 把各请求的温度、top-p 等参数交给 Sampler，与 Logits 一起决定本步返回的 token。
+
+### 14. Cluster Manager
+
+Nodes
+
+- Metrics　当前观测到的负载、延迟、吞吐和资源利用情况。
+- SLO　Planner 应遵循的服务目标。
+- Discovery　提供副本是否健康、是否就绪的信息。
+- Planner　根据现状和目标决定如何调整部署。
+- Scaling　决定目标副本数量。
+- Placement　决定副本放在哪台机器或哪组 GPU 上。
+- Recovery　决定怎样处理失效副本。
+- Orchestrator　执行具体的部署变更。
+- Engine Replicas　实际运行的 Engine 副本，接收部署操作与启动配置，并产生新的观测数据。
+
+Flows
+
+- Metrics → Planner（数据，图为虚线）向 Planner 提供队列、利用率、延迟等实测值。
+- SLO → Planner（目标依赖）SLO 约束 Planner 的决策。传入的具体阈值属于元数据。
+- Health（数据，图为虚线）Discovery 将实例健康状态提供给 Planner。
+- Planner 到 Scaling、Placement、Recovery（控制，图为实线）Planner 决定启动扩缩容、放置或恢复，可以同时涉及多项操作。
+- Scaling、Placement、Recovery 到 Orchestrator（数据＋控制）三个分支分别提供目标副本数、放置方案和恢复方案。方案是数据，要求编排器应用方案是控制。
+- Manage replicas（控制）Orchestrator 对 Engine Replicas 执行创建、停止、替换等操作。接收方是 Engine 副本本身，Orchestrator 不直接操作 Engine 内部组件。
+- Launch config（数据）Orchestrator 在创建副本时把启动配置（模型、版本、并行方式）交给 Engine Replicas，内容来自 Placement 给出的 Assignments 等方案。Engine 内部由 Weight Manager 接收并据此加载权重。
+- Telemetry（数据，图为虚线）Engine Replicas 把调整后的实际运行指标送回 Metrics，供下一轮决策使用。
+
+补充 Flows
+
+- Serving metrics、Targets、Health（数据）Planner 分别收到实际负载与延迟、SLO 阈值、实例健康记录。
+- Plan scaling、Plan placement、Plan recovery（控制）Planner 按需要启动副本数调整、设备放置或故障恢复。这三项可以组合执行。
+- Target count、Assignments、Recovery plan（数据）三个分支把目标副本数、设备分配和恢复方案交给 Orchestrator，由它下发 Manage replicas 操作。
+- Replica status（数据）Engine Replicas 向 Orchestrator 返回副本的实际状态，例如正在启动、已经就绪或启动失败。
+- Observed state（数据）Orchestrator 将实际副本数、运行状态和放置位置反馈给 Planner。比如目标是三个就绪副本，而实际只就绪两个，Planner 可以据此安排下一次调整。
+
+### 15. Discovery
+
+Nodes
+
+- Service Replicas　需要被发现和访问的服务实例。
+- Registration　处理实例注册，接收身份、地址及服务能力。
+- Lease / Readiness　跟踪租约是否有效、实例是否已准备好接单。
+- Registry　保存当前实例记录及状态。
+- Watch / Lookup　向消费者提供变更订阅或按需查询。
+- Router、Frontend、Cluster Manager　分别关心可用 Engine、Router 端点和副本健康状态。
+
+Flows
+
+- Register（控制）Service Replicas 发起注册。实例 ID、端点和模型标识是注册携带的数据。
+- Heartbeat（控制）实例定期保活，使 Discovery 知道租约仍可续期。
+- Registration → Registry（数据）把注册得到的实例记录写入 Registry。
+- Refresh / expire（控制，图为实线）续租、就绪状态变化或租约过期，触发 Registry 更新实例的可用状态。
+- Registry → Watch / Lookup（数据）提供当前实例记录或状态变更，供查询和订阅返回。
+- Ready engines（数据，图为虚线）Router 收到可接单的 Engine 列表。
+- Router endpoints（数据，图为虚线）Frontend 收到可用 Router 的地址。
+- Health（数据，图为虚线）Cluster Manager 收到副本健康状态，随后可以决定是否恢复或替换。
+
+补充 Flows
+
+- Register / deregister（控制）实例上线时注册，正常下线时可以主动注销。异常退出后，租约过期也会使端点退出可用集合。
+- Readiness、Ready flag（数据）实例向 Lease / Readiness 报告是否可以接单，后者将就绪标志写入 Registry。正在加载模型的实例可以持续发送 Heartbeat，同时保持未就绪状态。
+- Endpoint change（数据）Registration 把实例 ID、端点及新增或移除标记交给 Registry。
+- Snapshot / deltas（数据）Registry 为查询提供当前记录，为持续订阅提供初始快照及后续变更。
+- Read / watch（控制）Watch / Lookup 向 Registry 发起内部读取或订阅。单次查询取当前记录，持续订阅还会消费后续变更。
+- Watch engines、Lookup router、Watch health（控制）Router 订阅就绪 Engine，Frontend 查询 Router 端点，Cluster Manager 订阅健康变化。Ready engines、Router endpoints 和 Health 三条实线分别返回相应数据。
+
+### 16. Shared KV
+
+Nodes
+
+- Source Engine　产生并持有某段前缀 KV 的 Engine。
+- Target Engine　需要复用这段前缀的 Engine。
+- KV Transfer　在 Engine 与 Engine、Engine 与存储之间搬运 KV，分为 Store Transfer 与 Peer Transfer。两端 Engine 都经各自的 KV Connector 与它交互。
+- Store Transfer　在 Engine 与 KV Store 之间搬运 KV：存入新算出的块，或为其他 Engine 取回已缓存的前缀。
+- Peer Transfer　在 Engine 与 Engine 之间直接搬运 KV，不经过 KV Store，例如从持有前缀的 Engine 直接拉取前缀。Disaggregated 部署中它还承担 prefill → decode 的交接，见第 17 节。
+- KV Store　共享缓存服务，包含 Block Directory 和 Storage Nodes。
+- Block Directory　记录块或前缀存在哪里。
+- Storage Nodes　保存实际 KV 数据。
+- KV Events　接收缓存新增、驱逐等事件。
+- Cache Index　汇总已知的前缀及其可用位置。
+- Router　利用前缀位置元数据辅助选实例。
+
+Flows
+
+- Save KV（数据）Source Engine 把可复用的 KV 块交给 Store Transfer，存入 KV Store 供后续请求复用。
+- Restore prefix（数据）Store Transfer 将已缓存的前缀块恢复到 Target Engine，使后续请求可以复用。
+- Cached prefix（数据）若前缀仍驻留在 Source Engine 的显存里，Peer Transfer 可以直接从该 Engine 读出这些块，送给 Target Engine，不必经过 KV Store。
+- Locations（数据，图为虚线）Block Directory 向 Store Transfer 提供块地址、存储节点或存储层级等位置元数据。
+- Store / load（双向数据，含读写操作）存入时 KV 块经 Store Transfer 流向 Storage Nodes，加载时从 Storage Nodes 流回 Store Transfer。
+- Cache changes（事件数据）Source Engine 在本地新增或驱逐缓存后，把“哪个前缀、在哪个位置、发生了什么变化”发给 KV Events。
+- Storage Nodes → KV Events（事件数据，图为虚线）存储侧也上报自己的新增或驱逐记录。
+- KV Events → Cache Index（数据＋控制）事件记录携带索引增量，消费该事件后触发 Cache Index 更新。
+- Prefix locations（数据，图为虚线）Cache Index 将前缀位置提供给 Router。路由器得到的是位置元数据，实际 KV 块沿 Store Transfer 或 Peer Transfer 路径搬运，取决于前缀位于 KV Store 还是某个 Engine。
+
+补充 Flows
+
+- Fetch prefix、KV / miss（控制、数据）Target Engine 请求恢复前缀。命中时 Store Transfer 返回可复用的 KV 块。若位置提示过时或块已被驱逐，则返回 miss，接收方通过本地 prefill 计算未命中的提示词部分。
+- Fetch peer prefix、Cached prefix、KV / miss（控制、数据、数据）Cache Index 指出前缀位于某个 Engine 时，Target Engine 经 Peer Transfer 请求这段前缀，Peer Transfer 从源 Engine 读出块并返回。源 Engine 可能在此期间驱逐这些块，因此同样可能返回 miss。从 Engine 拉取省去了经过存储的一跳，但会占用源 Engine 的显存带宽与网卡。
+- Lookup blocks、Locations / miss（控制、数据）Store Transfer 按块键查询 Block Directory。目录返回存储位置或未命中结果，传输层据此决定是否向 Storage Nodes 读取。
+- Block changes（数据）Storage Nodes 在块写入成功或被驱逐后，把块键和位置变更送入 Block Directory，使后续查找反映存储现状。
+- Store events、Index updates（数据）存储端将新增和驱逐事件送入 KV Events，事件流再把变化送入 Cache Index。存储目录用于实际寻址，路由索引用于选择可能命中的位置。
+- Lookup prefix（控制）Router 以请求前缀查询 Cache Index，Prefix locations 返回候选位置，实际恢复由 Store Transfer 或 Peer Transfer 完成。
+- Peer Transfer 只需要知道源和目的 Engine，不查询 Block Directory；Store Transfer 则必须先查目录才能寻址。这是两者在控制路径上的主要区别。
+
+## Disaggregated Serving
+
+第 6–16 节默认 Aggregated 部署（同一个 Engine 既做 prefill 也做 decode）。本节只记录 Disaggregated 部署相对 Aggregated 新增或改变的节点与 Flows。图中橙色粗边框为新增节点，蓝色虚线边框为行为有变化的节点，橙色的线为新增 Flow。
+
+### 17. Request Lifecycle
+
+Nodes
+
+- Prefill Engine　只做 prefill 的 Engine。
+- Decode Engine　只做 decode 的 Engine。
+- Prefill（改变）完成 prefill 后即结束，返回接续状态并交出 prompt KV。
+- Router（改变）按顺序发起两次派发。
+- Waiting for Remote KV（新增）Decode Engine 中等待 prompt KV 到齐的请求。
+- Peer Transfer（新增）在两个 Engine 之间交接 prompt KV。
+
+Flows
+
+- Prefill request（新增，数据）Router 先把请求派给 Prefill Engine。
+- Request state（新增，数据）Prefill Engine 返回接续生成所需的状态：首个 token，以及 decode 端取 KV 所需的传输参数。
+- Decode request（新增，数据）Router 据此把请求派给 Decode Engine。这是 proxy 式编排；也有系统先把请求交给 Decode Engine，由它发起远程 prefill。
+- Prompt KV、KV blocks（新增，数据）prompt 的 KV 经 Peer Transfer 送达 Decode Engine，可以由 prefill 端逐层推送，也可以由 decode 端事后拉取。
+- KV ready（控制）KV 收齐后请求才能开始 decode，未被计算掩盖的 T_xfer 计入 TTFT。
+
+补充 Flows
+
+- 首个 token 可以由 Prefill Engine 直接返回给 Frontend，也可以交给 Decode Engine 统一输出，图中采用后者。
+
+### 18. System Architecture
+
+Nodes
+
+- Prefill Engines、Decode Engines（改变）按角色分成两个池的 Engine replicas。
+- Router、Peer Transfer、Cluster Manager、Discovery（改变）行为见第 19–22 节。
+
+Flows
+
+- Prefill request、Request state、Decode request（新增，数据）同第 17 节。
+- Prompt KV、KV blocks（新增，数据）prompt KV 经 Peer Transfer 从 Prefill Engines 送到 Decode Engines。
+- Handoff complete（新增，控制）Decode Engine 收齐 KV 后通知 Prefill Engine，后者才能释放这些块。
+- Launch config (role)（数据）Launch config 多了角色字段，两类 Engine 可以选用不同的并行策略。
+- Register (role)、Ready engines by role（控制、数据）注册时带上角色，Router 据此分别得到两类候选。
+
+补充 Flows
+
+- 图中省略了与 Aggregated 相同的 Dispatch、Load、Telemetry、Health、Checkpoint Store 与 KV Store / KV Events。Shared KV 可以与 Disaggregated 共存，例如 Prefill Engine 在交接的同时把可复用的前缀存入 KV Store。
+
+### 19. Router
+
+Nodes
+
+- Candidate Filter（改变）按角色把就绪 Engine 分成两类候选。
+- Prefill Selection（改变）即原来的 Selection，关心前缀命中与排队长度（决定 TTFT）。
+- Decode Selection（新增）关心剩余 KV 容量与当前 batch 大小（决定 TPOT），并考虑与 Prefill Engine 之间的互联。
+- Two-stage Orchestration（新增）按顺序发起两次派发。
+
+Flows
+
+- Prefill candidates、Decode candidates（新增，数据）Candidate Filter 把两类候选分别交给两个 Selection。
+- Prefill target、Decode target（新增，数据）两个 Selection 的结果交给 Two-stage Orchestration。若 KV 逐层推送，Decode target 必须在 prefill 开始前确定。
+- Prefill request、Request state、Decode request（新增，数据）同第 17 节。
+- Ready engines by role（数据）Discovery 提供带角色的就绪实例。
+
+### 20. Scheduler
+
+Nodes
+
+- State Update、Finished（改变）Prefill 端的请求在 prefill 后即结束。
+- Pending Send（新增）Prefill 端已结束、但块仍在等待对端读取的请求。
+- KV Check（改变）Decode 端的请求整段 prompt 都由远端提供，只分配块、不安排 prefill。
+- Waiting for Remote KV（新增）Decode 端等待 KV 到齐的请求。
+- Scheduler-side Connector（改变）对端由 KV Store 变为另一个 Engine。
+
+Flows
+
+- Stop after prefill（控制）Prefill 端生成首个 token 后请求即结束。
+- Request finished、Transfer params（新增，控制、数据）Prefill 端在请求结束时询问 Connector，后者要求延迟释放，并给出 decode 端取 KV 所需的传输参数，作为 Request state 的一部分回到 Router。
+- Delay free、Sends finished、Release blocks（新增，控制、数据、控制）块进入 Pending Send，Step output 报告发送完成（即对端 Handoff complete）后才交还 KV Manager。
+- Lookup external KV、Remote hits、Allocated blocks（新增）Decode 端经 Connector 得知整段 prompt 都能从远端获得，并把分配好的块交给 Connector 作为接收目标。
+- Await KV、Receives finished、KV ready（新增）请求先进入 Waiting for Remote KV，Step output 报告接收完成后才进入 Running Requests。
+
+补充 Flows
+
+- 两端多出的"等待传输"状态都占着块却不参与计算。传输变慢时，Prefill 端的 KV 容量会先被 Pending Send 耗尽。
+
+### 21. KV Connector
+
+Nodes
+
+- Save KV、Load KV、Peer Transfer（改变）结构与第 10 节相同，只是对端由 KV Store 变为另一个 Engine。
+
+Flows
+
+- Layer i K/V（新增，数据）prefill 端逐层把 K/V 推送给 decode 端。另一种做法是 decode 端在 prefill 完成后按传输参数直接读取 prefill 端的块，例如 vLLM 的 NixlConnector。
+- All layers received、Handoff complete（控制）decode 端收齐所有层后通知 prefill 端。
+
+补充 Flows
+
+- 两端并行策略可以不同（例如 Prefill TP=4、Decode TP=2），此时 Connector 还要在两种 KV layout 之间转换。
+
+### 22. Cluster Manager & Discovery
+
+Nodes
+
+- Planner、Scaling（改变）分别依据 TTFT 与 TPOT 独立调整 Prefill 池与 Decode 池的规模（P:D 比例）。
+- Placement（改变）尽量把会配对的 Prefill 与 Decode Engine 放在高带宽互联的同一域内。
+- Registry（改变）每条记录多了角色字段。
+
+Flows
+
+- TTFT / TPOT per pool（数据）按池统计的指标。
+- Target count (P, D)（数据）两个池各自的目标副本数。
+- Launch config (role=prefill / decode)、Register (role)、Ready engines by role（数据、控制、数据）同第 18 节。
+
+补充 Flows
+
+- 故障处理也要考虑两端：Prefill Engine 故障只需重新 prefill，Decode Engine 故障则会丢失已经交接过去的 KV。
+- 其余 Components（Frontend、KV Manager、Weight Manager、Executor、GPU Workers）结构不变。KV Manager 中块的生命周期变长了，但由 Scheduler 与 KV Connector 控制。
+
+## Level 5 · Problem-driven Analysis
+
+Level 4 当前只有章节标题。第 15 张图是 Level 5 的分析框架。
+
+Nodes
+
+- Problem　实际观察到的服务问题，例如流式请求的 token 间隔偶尔很长。
+- Bottleneck　导致该问题的资源限制或执行机制，例如长 prefill 占用了一次过长的调度步。
+- Mechanism　针对瓶颈选择的手段，例如分块 prefill。
+- Benefits　预期改善的指标，例如其他请求的尾部 token 间隔。
+- Trade-offs　可能付出的代价，例如长提示词自己的首 token 延迟增加。
+- Workload　验证结论所需的请求长度分布、到达率、并发等条件。
+- Evaluation　在给定负载下实测收益与代价。
+- Decision　根据证据决定是否采用，以及在哪些负载或配置下采用。
+
+Flows
+
+- Problem → Bottleneck（分析依赖）从观察到的现象追查原因。
+- Bottleneck → Mechanism（分析依赖）根据已定位的限制选择优化手段。
+- Mechanism → Benefits、Trade-offs（分析依赖）分别推导这项手段可能改善什么、又会付出什么。
+- Benefits、Trade-offs → Evaluation（分析依赖）把预期收益和代价都转化成要测量的指标。
+- Workload → Evaluation（条件依赖）指定在怎样的请求分布和负载水平下做比较。
+- Evaluation → Decision（决策依赖）用实测结果确定优化的采用条件。

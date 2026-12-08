@@ -5,7 +5,7 @@ const languageLabels = {
   js: 'JavaScript', javascript: 'JavaScript', jsx: 'JSX',
   ts: 'TypeScript', typescript: 'TypeScript', tsx: 'TSX',
   py: 'Python', python: 'Python', python3: 'Python',
-  c: 'C', cpp: 'C++', 'c++': 'C++', csharp: 'C#', cs: 'C#',
+  c: 'C', cpp: 'C++', 'c++': 'C++', cuda: 'CUDA', csharp: 'C#', cs: 'C#',
   bash: 'Bash', sh: 'Shell', shell: 'Shell', shellscript: 'Shell', zsh: 'Zsh',
   asm: 'Assembly', java: 'Java', vue: 'Vue', ini: 'INI',
   f90: 'Fortran 90', fortran: 'Fortran', 'fortran-free-form': 'Fortran',

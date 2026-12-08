@@ -92,6 +92,7 @@ try {
     published: '2000-12-20', tags: ['integration-fixture', 'systems'], featured: true,
   };
   const uml = 'Parser -> Renderer: Integration fixture';
+  const cudaFence = '```cuda\n__global__ void kernel() {}\n```';
   const image = await sharp({ create: { width: 120, height: 60, channels: 3, background: '#667268' } }).png().toBuffer();
   await put('src/content/explorations/assets/fixture.png', image);
   await put('src/content/explorations/assets/Mixed Case Image.png', image);
@@ -108,6 +109,8 @@ try {
     '$$\n\\sum_{i=1}^{n} i = \\frac{n(n+1)}{2}\n$$',
     '',
     '```ts\nexport const fixtureNumber = 42;\n```',
+    '',
+    cudaFence,
     '',
     '![Accessible pipeline fixture|w=75%|credit: Integration test](./assets/fixture.png "Native image caption")',
     '',
@@ -180,6 +183,8 @@ try {
     '',
     '```js\nconst mdxFixture = true;\n```',
     '',
+    cudaFence,
+    '',
     '[^mdx-note]: Technical MDX footnote fixture for build-time SVG arrows.',
   ].join('\n')));
   await put('src/content/publications/publication-fixture.md', markdown({
@@ -224,7 +229,7 @@ try {
     assert.ok(elements(html, (node) => node.properties.className?.includes('katex')).length, 'KaTeX must render at build time');
     assert.ok(elements(html, (node) => node.properties.className?.includes('astro-code')).length, 'Syntax highlighting must be generated');
     const codeFrames = elements(html, (node) => node.properties.className?.includes('code-block'));
-    assert.equal(codeFrames.length, 1, 'Only the code fence gets a window; math and diagrams must stay separate');
+    assert.equal(codeFrames.length, 2, 'Only code fences get a window');
     const frame = codeFrames[0];
     const pre = frame.children.find((node) => node.tagName === 'pre');
     assert.ok(pre?.properties.className?.includes('astro-code'), 'Shiki must remain inside the code window');
@@ -237,6 +242,11 @@ try {
     assert.ok(copy.properties.hidden, 'Copy control must progressively enhance after JS initializes');
     assert.match(copy.properties.ariaLabel, /^Copy .+ code$/);
     assert.equal(copy.children.filter((node) => node.tagName === 'svg').length, 2);
+    const cuda = codeFrames[1].children.find((node) => node.tagName === 'pre');
+    assert.equal(cuda?.properties.dataLanguage, 'cuda');
+    assert.equal(cuda.properties.ariaLabel, 'CUDA code');
+    const [cudaLine] = cuda.children[0].children;
+    assert.ok(cudaLine.children.some((token) => token.properties?.style), 'CUDA code must contain highlighted tokens');
     assert.ok(elements(html, (node) => 'dataMermaid' in node.properties || 'data-mermaid' in node.properties).length, 'Mermaid source must survive both Markdown and MDX');
     assert.ok(elements(html, (node) => node.tagName === 'img' && String(node.properties.src).startsWith('data:image/svg+xml;base64,')).length, 'PlantUML must render from a local cache');
     assert.ok(elements(html, (node) => node.tagName === 'figure' && node.properties.className?.includes('content-figure')).length, 'Figure semantics must survive image optimization');

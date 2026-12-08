@@ -18,6 +18,7 @@
     "test:content": "node scripts/test-content.mjs",
     "check:links": "node scripts/check-links.mjs",
     "diagrams": "node scripts/cache-diagrams.mjs",
+    "check:mermaid": "node scripts/check-mermaid.mjs",
     "verify": "pnpm check && pnpm test && pnpm build && pnpm check:links && pnpm test:content",
     "ship": "node scripts/deploy.mjs",
     "ship:list": "node scripts/deploy.mjs --list",
